@@ -1,0 +1,11 @@
+# 运行残留（可再生，勿入库）
+server.log
+server.err.log
+server.pid
+capture.json
+shots/
+*_hits.txt
+
+# 缓存
+__pycache__/
+*.pyc
