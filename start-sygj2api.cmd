@@ -28,23 +28,21 @@ echo   To disable: start manually without them --
 echo     node server.mjs --port 8787
 echo   or edit this script: delete the line marked [AUTO-1/2] and
 echo   remove '--auto-approve' from ArgumentList marked [AUTO-2/2].
-echo   Verify at runtime: GET /health shows "auto_approve".
+echo   Verify at runtime: GET /sygj/status shows "auto_approve" (with token if set).
 echo ============================================================
 
 REM Single-instance guard: a running instance already owns port 8787 and server.pid.
 REM Starting a second one would fail with EADDRINUSE and overwrite server.pid,
 REM leaving the live process unmanageable by stop-sygj2api.cmd.
-set "STALE_PID="
 if exist "%DIR%\server.pid" (
-  set /p STALE_PID=<"%DIR%\server.pid"
-)
-if defined STALE_PID (
-  powershell -NoProfile -Command "if (Get-Process -Id %STALE_PID% -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>&1
+  REM Read/validate server.pid inside PowerShell via env var: never splice file content into a command string.
+  set "SYGJ_PIDFILE=%DIR%\server.pid"
+  powershell -NoProfile -Command "$raw = Get-Content -LiteralPath $env:SYGJ_PIDFILE -Raw -ErrorAction SilentlyContinue; $t = if ($null -eq $raw) { '' } else { $raw.Trim() }; if ($t -notmatch '^[0-9]{1,7}$') { exit 2 }; if (Get-Process -Id ([int]$t) -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>&1
   if not errorlevel 1 (
-    echo sygj2api already running with PID %STALE_PID%. Run stop-sygj2api.cmd first.
+    echo sygj2api already running. Run stop-sygj2api.cmd first.
     exit /b 1
   )
-  REM Stale pid file (process gone): remove it before writing a fresh one.
+  REM Stale or invalid pid file (process gone/unparsable): remove it before writing a fresh one.
   del "%DIR%\server.pid" >nul 2>&1
 )
 
