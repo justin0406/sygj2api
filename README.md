@@ -113,7 +113,8 @@ node server.mjs --port 8787
 流式：`"stream":true`，返回 `text/event-stream`：
 - 逐段 `delta.content`（正文增量）
 - **`delta.reasoning_content`**（思考过程，DeepSeek 风格；`"stream_thinking":false` 或 `SYGJ_STREAM_THINKING=0` 关闭）
-- **注释行** `: sygj-status {...}`（当前阶段，如「正在检索可用技能...」）与 `: sygj-interaction {...}`（待应答交互），SSE 规范保证标准客户端忽略它们
+- **注释行** `: sygj-status {...}`（当前阶段，如「正在检索可用技能...」）、`: sygj-interaction {...}`（待应答交互）与 `: sygj-keepalive {"status":…,"idle_ms":…}`（静默期心跳，默认每 15s），SSE 规范保证标准客户端忽略它们
+- 空闲心跳：工具执行期上游可静默最长 `SYGJ_TOOL_TIMEOUT_MS`（默认 900s），心跳让连接与客户端空闲计时（`ask.mjs --stream` 默认 600s）保持活跃，`SYGJ_SSE_KEEPALIVE_MS=0` 可关闭
 - 正常结束发 `finish_reason:"stop"` + `usage` + `sygj` 元信息 + `[DONE]`
 - **失败时发结构化 `data: {"error":{...},"sygj":{...}}` 并结束**：不再把 `[错误] …` 混进正文，也不会伪装成 `finish_reason:"stop"`
 
@@ -137,7 +138,7 @@ node server.mjs --port 8787
    - `turn_id` 可选但会当**乐观锁**校验：传了且与当前活跃轮次不一致（多半是换了轮）返回 **409**，不会误答到别的轮次。
    - `interactions[].actionable` 区分「可应答请求」与「信息性记录」：`update.permissionReview`、`update.skillPermissionBlock` 只是审核记录，不会进 pending。
    - 权限的原始 UUID 与派生 `perm-N` 都存在时，只把派生 id 暴露为可应答；失败回退也只会落到**同工具同目标**的那一条。
-4. 无人值守场景可设 `SYGJ_AUTO_ANSWER="按你的最佳判断继续"`（自动以该文本应答提问）和/或 `--auto-approve`（自动批准权限）。自动应答失败会回滚为「待人工应答」，不会留下假成功。
+4. 无人值守场景可设 `SYGJ_AUTO_ANSWER="按你的最佳判断继续"`（自动以该文本应答提问）和/或 `--auto-approve`（自动批准权限）。自动应答失败会回滚为「待人工应答」，不会留下假成功；此时正在等待的非流式请求会立即收到 408（带交互详情），可继续用 `/sygj/respond` 人工接管，不会卡到交互超时。
 
 **超时语义（重要）**：三段计时彼此独立，且基于**滚动静默**（任何属于本轮的上游事件都会重置）：
 
@@ -158,10 +159,14 @@ node server.mjs --port 8787
 
 **跨轮隔离**：网关给每轮分配 `turn_id` 并作为 `traceId` 传给上游；只接受带本轮 trace 或本轮 `sessionStart` 之后的事件，旧轮的迟到分片/结束事件会被丢弃。同一 session 的并发仍返回 409。
 
-**多轮会话**：OpenAI 客户端每次都会重发完整 `messages`，本网关会把这些历史转成生意管家的
-`session.prompt.history`（`[{role, content}]`，取最近 40 条）一起发过去，所以上下文能延续。
+**多轮会话**：不传 session 时（每次新开生意管家会话），OpenAI 客户端每次重发的完整 `messages` 历史会转成
+`session.prompt.history`（`[{role, content}]`，取最近 40 条）一起发过去，所以上下文能延续。历史有字符预算：
+总字符 `SYGJ_HISTORY_MAX_CHARS`（默认 100000）、单条 `SYGJ_HISTORY_ITEM_MAX_CHARS`（默认 20000），超出单条截断并加 `…[截断]`，
+总预算从最近往前保留、更早的整条丢弃（避免超长历史/单条几 MB 直接塞给上游）。
 响应头 `x-sygj-session` 给出本次会话 id；把该值放进下次请求的 `x-sygj-session` 头（或请求体 `session_id`）
-可复用同一个生意管家会话；不传则每次新开一个。`session_id` 只允许 `[A-Za-z0-9_-]{1,64}`，非法值返回 400（不再静默清洗成空串）。
+可复用同一个生意管家会话。**显式复用 session 时上游会话自身已有上下文，默认不再重发 `messages` 历史**
+（避免重复上下文与额外 token；如确需旧行为设 `SYGJ_REUSE_SESSION_HISTORY=1`）；不传 session 则每次新开一个。
+`session_id` 只允许 `[A-Za-z0-9_-]{1,64}`，非法值返回 400（不再静默清洗成空串）。
 
 ```bat
 curl -s http://127.0.0.1:8787/v1/chat/completions ^
@@ -169,7 +174,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
   -d "{\"model\":\"advanced\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"
 ```
 
-系统提示词：`messages` 里的 `system` 消息会以 `[系统指令] ...` 前缀拼进用户消息（生意管家的系统提示词是它自己的，不覆盖）。
+系统提示词：`messages` 里的**所有** `system` 消息按原顺序以空行连接合并，再以 `[系统指令] ...` 前缀拼进用户消息（不再只取第一条；生意管家的系统提示词是它自己的，不覆盖）。
 
 **工作目录**：不传时自动使用生意管家设置里的全局工作目录（`config.get().workDir`）。
 想给某个请求指定（比如让它读写某个项目目录），传 `work_dir` 字段：
@@ -191,7 +196,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
  "history":[{"role":"user","content":"上一轮的问题"},{"role":"assistant","content":"上一轮的回答"}]}
 ```
 
-`history` 可选，用于带上下文；`wait:false` 时返回 202 `{session_id,turn_id,status:"accepted",poll}`（适合异步触发）；
+`history` 可选，用于带上下文（同样套用上面的 40 条 / 总字符 `/…[截断]` 预算）；`wait:false` 时返回 202 `{session_id,turn_id,status:"accepted",poll}`（适合异步触发）；
 其它情况等本轮完成后返回 `{session_id,turn_id,run_id,trace_id,status,content,usage,latency_ms,interactions}`。
 
 ### 调试端点（默认关闭）
@@ -252,6 +257,10 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `SYGJ_HEARTBEAT_MAX_FAILS` | 2 | 连续失败几次才判定断连（避免一次页面卡顿误杀在途轮次） |
 | `SYGJ_WORKDIR` / `--workdir` | 空 | 默认工作目录覆盖：所有未显式指定 work_dir 的请求都用它（优先级：请求 > 此变量 > 生意管家全局配置）。`start-sygj2api.cmd` 默认设为项目目录 |
 | `SYGJ_STREAM_THINKING` | 1 | =0 关闭 SSE 的 `reasoning_content` 思考流 |
+| `SYGJ_SSE_KEEPALIVE_MS` | 15000 | SSE 注释心跳 `: sygj-keepalive` 间隔（毫秒）；=0 关闭 |
+| `SYGJ_HISTORY_MAX_CHARS` | 100000 | 会话历史总字符预算（从最近往前保留，超出丢弃更早的整条）；=0 不限制 |
+| `SYGJ_HISTORY_ITEM_MAX_CHARS` | 20000 | 单条历史字符上限（超出截断并加 `…[截断]`）；=0 不限制 |
+| `SYGJ_REUSE_SESSION_HISTORY` | 0 | =1 时显式复用 session 仍重发 `messages` 历史（默认不重发） |
 | `SYGJ_AUTO_ANSWER` | 空 | 非空时自动以该文本应答上游提问（无人值守；谨慎开启）。**`start-sygj2api.cmd` 默认已设置**，见「启动 / 停止」警示 |
 | `SYGJ_AUTO_APPROVE` / `--auto-approve` | 0 | =1 时自动批准权限请求（谨慎开启）。**`start-sygj2api.cmd` 默认已注入 `--auto-approve`**，见「启动 / 停止」警示 |
 | `SYGJ_ALLOW_ORIGIN` | 空 | 允许的浏览器 Origin（逗号分隔）。默认拒绝一切带 Origin 的请求 |

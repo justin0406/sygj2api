@@ -74,6 +74,17 @@ const MAX_TURN_MS = numConfig("SYGJ_MAX_TURN_MS", process.env.SYGJ_MAX_TURN_MS |
  * 生意管家自身 bash 工具最长 600s，这里默认 900s 留出余量。
  */
 const TOOL_TIMEOUT_MS = numConfig("SYGJ_TOOL_TIMEOUT_MS", process.env.SYGJ_TOOL_TIMEOUT_MS || "", 900000);
+// 静默/交互计时改为单只 watchdog 周期检查 deadline：事件只改数值，不再每个 chunk 重建 setTimeout（SY-11）。
+// 刻度取三段窗口最小值的 1/4，上限 1s；测试用短超时（1.5s）时约 375ms 粒度，超时点最多滞后一个刻度。
+const WATCHDOG_TICK_MS = Math.max(20, Math.min(1000, Math.floor(Math.min(TIMEOUT_MS, INTERACTION_TIMEOUT_MS, TOOL_TIMEOUT_MS) / 4)));
+// SSE 注释心跳间隔（毫秒；0 关闭）。工具执行期上游可静默最长 TOOL_TIMEOUT_MS（900s），
+// 而 ask.mjs --stream 默认 600s 无数据即判空闲超时；心跳让连接与客户端计时器保持活跃（SY-4）。
+const SSE_KEEPALIVE_MS = numConfig("SYGJ_SSE_KEEPALIVE_MS", process.env.SYGJ_SSE_KEEPALIVE_MS || "", 15000, 0);
+// 历史预算（SY-12）：总字符上限 + 单条上限（0 = 不限制）。从最近往前保留，超出单条截断并加标记。
+const HISTORY_MAX_CHARS = numConfig("SYGJ_HISTORY_MAX_CHARS", process.env.SYGJ_HISTORY_MAX_CHARS || "", 100000, 0);
+const HISTORY_ITEM_MAX_CHARS = numConfig("SYGJ_HISTORY_ITEM_MAX_CHARS", process.env.SYGJ_HISTORY_ITEM_MAX_CHARS || "", 20000, 0);
+// 显式复用 session 时默认不再重发 messages 历史（上游会话自身已有上下文）；=1 恢复旧行为（总是重发）。
+const REUSE_SESSION_HISTORY = /^(1|true|yes)$/i.test(String(process.env.SYGJ_REUSE_SESSION_HISTORY || "").trim());
 // 取消确认时限：发出 session.cancel 后等旧轮终态的最长时间，期间同 session 不允许开新轮（防止迟到事件串轮）。
 const CANCEL_GRACE_MS = numConfig("SYGJ_CANCEL_GRACE_MS", process.env.SYGJ_CANCEL_GRACE_MS || "", 10000);
 // 全局活跃轮次上限：生意管家是单窗口执行体，过多并发只会互相拖垮。
@@ -842,7 +853,11 @@ function beginTurn(sessionId, opts = {}) {
     interactions: [],
     resolve: null,
     reject: null,
-    timer: null,
+    // 计时状态（由 turn.watchdog 周期检查，不再持有一次性 setTimeout）：
+    // silenceDeadline = 距最近一次上游活动的静默截止点；interactionDeadline = 交互等待截止点。
+    silenceDeadline: 0,
+    interactionDeadline: 0,
+    watchdog: null,
     maxTimer: null,
     httpWaitRejected: false, // HTTP 等待已以 408 放掉，避免重复 reject
     httpWaitReleased: false, // 上面的释放是网关主动行为，之后的 close 不算客户端放弃
@@ -865,20 +880,56 @@ function beginTurn(sessionId, opts = {}) {
 
   turns.set(sessionId, turn);
   armSilenceTimer(turn);
+  turn.watchdog = setInterval(() => checkTurnDeadlines(turn), WATCHDOG_TICK_MS);
+  turn.watchdog.unref?.();
   return turn;
 }
 
+function stopTurnWatchdog(turn) {
+  if (turn.watchdog) {
+    clearInterval(turn.watchdog);
+    turn.watchdog = null;
+  }
+}
+
 /**
- * 滚动静默计时：任何真实上游活动都重置。交互等待期间由交互计时器接管。
+ * 滚动静默计时：任何真实上游活动都只更新 deadline 数值（O(1)）。交互等待期间由交互计时器接管。
  * 工具执行期（turn.inTool）用更长的 TOOL_TIMEOUT_MS —— 实测该期间上游完全不发事件。
  */
 function armSilenceTimer(turn, delay) {
-  clearTimeout(turn.timer);
   if (turn.done) return;
   const base = turn.inTool ? TOOL_TIMEOUT_MS : TIMEOUT_MS;
-  const windowMs = delay ?? base;
-  turn.timer = setTimeout(() => {
-    if (turn.done) return;
+  turn.silenceDeadline = Date.now() + (delay ?? base);
+  turn.interactionDeadline = 0;
+}
+
+/** 交互等待上限：与静默超时完全独立，默认 900s。 */
+function armInteractionTimer(turn) {
+  if (turn.done) return;
+  turn.interactionDeadline = Date.now() + INTERACTION_TIMEOUT_MS;
+  turn.silenceDeadline = 0;
+}
+
+/** watchdog 单次检查：先判交互等待截止点，再判静默截止点（与原两套 setTimeout 语义一致）。 */
+function checkTurnDeadlines(turn) {
+  if (turn.done) return;
+  const now = Date.now();
+  if (turn.interactionDeadline && now >= turn.interactionDeadline) {
+    const pending = pendingInteractions(turn);
+    if (!pending.length) {
+      armSilenceTimer(turn);
+      return;
+    }
+    finishTurn(
+      turn,
+      `交互等待超时（${Math.round(INTERACTION_TIMEOUT_MS / 1000)}s 内未应答 ${pending.length} 个交互），已取消本轮`,
+      504,
+      FAILED_STATUS.INTERACTION_TIMEOUT,
+      "api_interaction_timeout"
+    );
+    return;
+  }
+  if (turn.silenceDeadline && now >= turn.silenceDeadline) {
     const pending = pendingInteractions(turn);
     if (pending.length) {
       // 兜底：正常情况下交互一到就会切到交互计时器，这里只防御状态错位。
@@ -894,28 +945,27 @@ function armSilenceTimer(turn, delay) {
       FAILED_STATUS.TIMEOUT,
       "api_timeout"
     );
-  }, windowMs);
+  }
 }
 
-/** 交互等待上限：与静默超时完全独立，默认 900s。 */
-function armInteractionTimer(turn) {
-  clearTimeout(turn.timer);
+/**
+ * 以 408 释放正在 await 的非流式 HTTP 客户端（轮次保持活跃，可继续人工/自动应答），
+ * 并把计时切到交互等待窗口。幂等：已释放过则只续交互计时。
+ */
+function releaseHttpWaiter(turn, entry) {
   if (turn.done) return;
-  turn.timer = setTimeout(() => {
-    if (turn.done) return;
-    const pending = pendingInteractions(turn);
-    if (!pending.length) {
-      armSilenceTimer(turn);
-      return;
-    }
-    finishTurn(
-      turn,
-      `交互等待超时（${Math.round(INTERACTION_TIMEOUT_MS / 1000)}s 内未应答 ${pending.length} 个交互），已取消本轮`,
-      504,
-      FAILED_STATUS.INTERACTION_TIMEOUT,
-      "api_interaction_timeout"
-    );
-  }, INTERACTION_TIMEOUT_MS);
+  if (turn.httpWaitRejected) {
+    armInteractionTimer(turn);
+    return;
+  }
+  turn.httpWaitRejected = true;
+  turn.httpWaitReleased = true; // 后续 close 事件不代表客户端放弃
+  turn.status = "waiting_interaction";
+  const pending = pendingInteractions(turn);
+  const err = interactionPendingError(turn, pending.length ? pending : entry ? [entry] : []);
+  emit(turn, { type: "waiting", error: err, interaction: entry });
+  turn.reject(err);
+  armInteractionTimer(turn);
 }
 
 function interactionPendingError(turn, pending) {
@@ -940,7 +990,7 @@ function teardownTurn(turn, err, status, cancelReason) {
   turn.done = true;
   turn.status = status;
   turn.error = err;
-  clearTimeout(turn.timer);
+  stopTurnWatchdog(turn);
   clearTimeout(turn.maxTimer);
   turns.delete(turn.sessionId);
   recordFinished(turn, status);
@@ -1151,7 +1201,7 @@ function applyNotification(method, p) {
     turn.status = "done";
     turn.error = null;
     turn.loopEndReason = obj.loopEndReason || null;
-    clearTimeout(turn.timer);
+    stopTurnWatchdog(turn);
     clearTimeout(turn.maxTimer);
     emit(turn, {
       type: "end",
@@ -1219,18 +1269,7 @@ function applyNotification(method, p) {
 
     if (!willAutoHandle) {
       // 交互出现：从“静默计时”切到“交互等待计时”，并把 HTTP 等待以 408 放掉（流式连接保持）。
-      if (!turn.httpWaitRejected) {
-        turn.httpWaitRejected = true;
-        turn.httpWaitReleased = true; // 后续 close 事件不代表客户端放弃
-        turn.status = "waiting_interaction";
-        const err = interactionPendingError(turn, [entry]);
-        emit(turn, { type: "waiting", error: err, interaction: entry });
-        clearTimeout(turn.timer);
-        turn.reject(err);
-        armInteractionTimer(turn);
-      } else {
-        armInteractionTimer(turn);
-      }
+      releaseHttpWaiter(turn, entry);
     } else {
       if (!turn.httpWaitRejected) turn.status = "waiting_interaction";
       armInteractionTimer(turn);
@@ -1253,6 +1292,14 @@ function autoRespond(turn, entry, kind, payload) {
   if (entry.state !== "pending" || entry.answered) return;
   entry.state = "responding";
   const ctx = { sessionId: turn.sessionId, sandboxId: entry.sandboxId, agentCode: entry.agentCode };
+  const fail = (reason) => {
+    entry.state = "pending";
+    if (turn.done) return;
+    log("自动应答失败，回退为待人工应答:", entry.requestId, kind, String(reason).slice(0, 160));
+    // 自动应答原本跳过 408 释放（避免代答成功后客户端误收 408）；失败后必须立即把正在 await 的
+    // 非流式请求以 408 放回人工，否则它要卡到交互超时（默认 900s）才拿 504（SY-5）。
+    if (!entry.answered && pendingInteractions(turn).length) releaseHttpWaiter(turn, entry);
+  };
   page
     .respondInteraction(kind, entry.requestId, payload, ctx)
     .then((r) => {
@@ -1263,14 +1310,10 @@ function autoRespond(turn, entry, kind, payload) {
         log("自动应答成功:", entry.requestId, kind);
         afterInteractionSettled(turn);
       } else {
-        entry.state = "pending";
-        log("自动应答失败，回退为待人工应答:", entry.requestId, kind, String(r).slice(0, 160));
+        fail(r);
       }
     })
-    .catch((e) => {
-      entry.state = "pending";
-      log("自动应答异常，回退为待人工应答:", entry.requestId, kind, e.message);
-    });
+    .catch((e) => fail(e?.message || e));
 }
 
 /** 交互全部应答后：回到 running，并恢复静默计时。 */
@@ -1494,6 +1537,27 @@ function sseSend(res, obj) {
   res.write(`data: ${typeof obj === "string" ? obj : JSON.stringify(obj)}\n\n`);
 }
 
+/**
+ * history 字符预算：从最近往前保留，单条超 itemMax 截断并加标记，总字符超 maxChars 丢弃更早条目
+ * （最近一条自身就超总预算时截断到 budget）。maxChars / itemMax 为 0 表示不限制。
+ */
+function budgetHistory(list, maxChars = HISTORY_MAX_CHARS, itemMax = HISTORY_ITEM_MAX_CHARS) {
+  const marker = "…[截断]";
+  const out = [];
+  let total = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    let text = String(list[i].content ?? "");
+    if (itemMax > 0 && text.length > itemMax) text = text.slice(0, itemMax) + marker;
+    if (maxChars > 0 && total + text.length > maxChars) {
+      if (out.length) break;
+      text = text.slice(0, Math.max(0, maxChars - marker.length)) + marker;
+    }
+    out.push({ role: list[i].role, content: text });
+    total += text.length;
+  }
+  return out.reverse();
+}
+
 /** 把 OpenAI 的 messages 转成生意管家的 history（不含最后一条 user）。 */
 function buildHistory(messages, lastUser) {
   const idx = messages.lastIndexOf(lastUser);
@@ -1505,8 +1569,8 @@ function buildHistory(messages, lastUser) {
     if (!text) continue;
     history.push({ role: m.role, content: text });
   }
-  // 生意管家自身的会话历史通常不会很长，这里只保留最近 40 条，避免超长 prompt。
-  return history.slice(-40);
+  // 只保留最近 40 条，再按总字符/单条预算从最近向前裁剪，避免超长历史直接塞给上游。
+  return budgetHistory(history.slice(-40));
 }
 
 /** 客户端提前断开：本轮已无人接收，及时中止上游，别让生意管家空跑。 */
@@ -1544,18 +1608,22 @@ async function handleChatCompletions(req, res, body) {
   const lastUser = userMsgs[userMsgs.length - 1];
   if (!lastUser) return json(res, 400, errBody("缺少 role=user 的消息", "invalid_request_error"));
   let content = messageText(lastUser).trim();
-  const systemMsg = messages.find((m) => m.role === "system");
-  if (systemMsg) {
-    const sys = messageText(systemMsg).trim();
-    if (sys) content = `[系统指令] ${sys}\n\n${content}`;
-  }
+  // 合并全部 system 消息（按原顺序，空段丢弃，以空行分隔），不再只取第一条（SY-12）。
+  const sys = messages
+    .filter((m) => m.role === "system")
+    .map((m) => messageText(m).trim())
+    .filter(Boolean)
+    .join("\n\n");
+  if (sys) content = `[系统指令] ${sys}\n\n${content}`;
   if (!content) return json(res, 400, errBody("user 消息内容为空", "invalid_request_error"));
 
-  const sessionId = resolveSessionId(body.session_id || req.headers["x-sygj-session"]);
+  const explicitSession = body.session_id || req.headers["x-sygj-session"];
+  const sessionId = resolveSessionId(explicitSession);
   if (sessionId === null) {
     return json(res, 400, errBody("session_id 只能包含字母、数字、下划线和连字符，长度 1~64", "invalid_request_error"));
   }
-  const history = buildHistory(messages, lastUser);
+  // 显式复用 session 时上游会话自身已有上下文，默认不重发 messages 历史（SY-12）。
+  const history = explicitSession && !REUSE_SESSION_HISTORY ? [] : buildHistory(messages, lastUser);
   const workDir = String(body.work_dir || req.headers["x-sygj-workdir"] || "").trim();
   const stream = body.stream === true;
   const model = body.model || "advanced";
@@ -1579,6 +1647,27 @@ async function handleChatCompletions(req, res, body) {
       if (closed || res.writableEnded || res.destroyed) return;
       res.write(`: sygj-${name} ${JSON.stringify(obj)}\n\n`);
     };
+    // 空闲心跳：任何 finish/close 路径都要清理，避免 interval 泄漏到已结束的响应上。
+    let keepaliveTimer = null;
+    const stopKeepalive = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    };
+    if (SSE_KEEPALIVE_MS > 0) {
+      keepaliveTimer = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          stopKeepalive();
+          return;
+        }
+        sseComment("keepalive", {
+          status: turnStatusView(turn),
+          idle_ms: Date.now() - (turn.lastEventAt || turn.startedAt),
+        });
+      }, SSE_KEEPALIVE_MS);
+      keepaliveTimer.unref?.();
+    }
     const turnMeta = () => ({
       ...turnSnapshot(turn),
       status: turnStatusView(turn),
@@ -1598,6 +1687,7 @@ async function handleChatCompletions(req, res, body) {
     };
     // 正常结束：finish_reason + usage + sygj 元信息 + [DONE]
     const finish = (finishReason = "stop") => {
+      stopKeepalive();
       if (closed || res.writableEnded || res.destroyed) return;
       closed = true;
       turn.listeners.clear();
@@ -1623,6 +1713,7 @@ async function handleChatCompletions(req, res, body) {
     // 失败结束：按 OpenAI 惯例发 error 事件，不发 finish_reason/usage/[DONE]，
     // 避免客户端把“上游失败”当成“正常回答结束”。
     const finishWithError = (err) => {
+      stopKeepalive();
       if (closed || res.writableEnded || res.destroyed) return;
       closed = true;
       turn.listeners.clear();
@@ -1676,6 +1767,7 @@ async function handleChatCompletions(req, res, body) {
     // 客户端提前断开：本轮已无人接收，及时中止上游，别让生意管家空跑。
     // 流式连接只有在真断开时才会走到这里（交互等待期间流是保持打开的），所以 force=true。
     res.on("close", () => {
+      stopKeepalive();
       if (closed || res.writableEnded) return;
       closed = true;
       turn.listeners.clear();
@@ -1729,10 +1821,12 @@ async function handleNativePrompt(req, res, body) {
     return json(res, 400, errBody("session_id 只能包含字母、数字、下划线和连字符，长度 1~64", "invalid_request_error"));
   }
   const history = Array.isArray(body.history)
-    ? body.history
-        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
-        .map((m) => ({ role: m.role, content: m.content }))
-        .slice(-40)
+    ? budgetHistory(
+        body.history
+          .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
+          .map((m) => ({ role: m.role, content: m.content }))
+          .slice(-40)
+      )
     : undefined;
   const wait = body.wait !== false;
   const workDir = String(body.work_dir || req.headers["x-sygj-workdir"] || "").trim();

@@ -93,6 +93,8 @@ const mock = {
   pageGone: false, // true 时页面没有可用的 electronAPI（模拟停在登录页）
   toolSilentMs: 0, // >0 时模拟「工具执行期间上游完全静默」这么久
   silentWithToolCall: true, // false 时静默期不发 toolCall（对照组：纯静默，应被常规超时杀掉）
+  slowChunks: null, // { parts: string[], intervalMs: number, end: boolean } 按间隔慢速推送 messageChunk；end=false 时不发 sessionEnd
+  userQuestionFailures: 0, // >0 时下一次 respondUserQuestion 返回 {success:false}（模拟自动应答被上游拒绝）
 };
 
 const WS_PATH = "/devtools/page/mock-1";
@@ -252,14 +254,29 @@ cdpServer.on("upgrade", (req, socket) => {
       // traceId 可被测试覆盖：默认不回显网关传入的 traceId（与“上游自造 trace”等价）。
       push("update.sessionStart", { runId: "turn_mock", traceId: mock.traceId ?? "trace_mock" });
       push("update.processingStatus", { detail: "正在检索可用技能...", phase: "thinking" });
-      for (const part of (mock.think || "").split("|")) {
-        if (part) push("update.thoughtChunk", { content: part, attemptId: "att-1" });
-      }
-      for (const part of mock.reply.split("|")) push("update.messageChunk", { content: part });
       const finish = () => {
         push("update.tokenUsage", { model: "advanced", promptTokens: 10, completionTokens: 5, totalTokens: 15 });
         push("update.sessionEnd", { loopEndReason: "final_answer", iterationCount: 1, skills: [] });
       };
+      if (mock.slowChunks) {
+        // 慢速分片：用于验证滚动静默超时 watchdog（事件跨过 TIMEOUT_MS 仍存活 / 停止事件后按时超时）
+        const slow = mock.slowChunks;
+        let idx = 0;
+        const tick = () => {
+          if (idx >= slow.parts.length) {
+            if (slow.end) finish();
+            return;
+          }
+          push("update.messageChunk", { content: slow.parts[idx++] });
+          setTimeout(tick, slow.intervalMs);
+        };
+        setTimeout(tick, slow.intervalMs);
+        return;
+      }
+      for (const part of (mock.think || "").split("|")) {
+        if (part) push("update.thoughtChunk", { content: part, attemptId: "att-1" });
+      }
+      for (const part of mock.reply.split("|")) push("update.messageChunk", { content: part });
       // 工具静默：复刻实测的真实时序 —— 工具执行期间上游完全不发事件。
       // 用于验证「工具期用 TOOL_TIMEOUT_MS，不被常规静默超时误杀」。
       if (mock.toolSilentMs > 0) {
@@ -317,6 +334,10 @@ cdpServer.on("upgrade", (req, socket) => {
     // 交互应答（page.respondInteraction 生成的 evaluate）
     if (expr.includes("agent.respondUserQuestion(")) {
       mock.responds.push({ kind: "userQuestion", expr });
+      if (mock.userQuestionFailures > 0) {
+        mock.userQuestionFailures--;
+        return explicit({ success: false });
+      }
       if (mock.askSession) {
         const sid = mock.askSession;
         notify("update.sessionEnd", { sessionId: sid, loopEndReason: "final_answer", iterationCount: 1, skills: [] });
@@ -461,6 +482,91 @@ async function spawnInstance(port, extraEnv = {}) {
 }
 
 try {
+  // 0a. CdpMini（SY-10）：连接超时关 socket、关闭连接立即拒绝 pending、send 定时器清理/unref
+  {
+    const { CdpMini } = await import("../lib/cdp-mini.mjs");
+    class FakeWS {
+      constructor(url) { this.url = url; this.listeners = {}; this.sent = []; this.closed = false; FakeWS.last = this; }
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+      emit(type, ev = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(ev); }
+      send(data) { this.sent.push(data); }
+      close() { if (this.closed) return; this.closed = true; this.emit("close"); }
+    }
+    const origWS = globalThis.WebSocket;
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    const timerRecs = [];
+    globalThis.WebSocket = FakeWS;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const t = origST(fn, ms, ...args);
+      timerRecs.push({ t, ms, cleared: false });
+      return t;
+    };
+    globalThis.clearTimeout = (t) => {
+      const rec = timerRecs.find((r) => r.t === t);
+      if (rec) rec.cleared = true;
+      return origCT(t);
+    };
+    try {
+      // 连接超时：reject 且主动 close socket
+      const c1 = new CdpMini("ws://fake/timeout", { connectTimeoutMs: 15 });
+      let err1 = null;
+      try { await c1.connect(); } catch (e) { err1 = e; }
+      check("CdpMini 连接超时 reject 并关闭 socket", /ws timeout/.test(err1?.message || "") && FakeWS.last.closed === true, `${err1?.message} closed=${FakeWS.last.closed}`);
+
+      // 正常连接：connect 超时定时器在 open 后清理且已 unref
+      const c2 = new CdpMini("ws://fake/open", { sendTimeoutMs: 5000, connectTimeoutMs: 2500 });
+      const pOpen = c2.connect();
+      const ws2 = FakeWS.last;
+      ws2.emit("open");
+      await pOpen;
+      const connTimer = timerRecs.find((r) => r.ms === 2500);
+      check("CdpMini open 后清理连接超时定时器（unref）", !!connTimer && connTimer.cleared === true && typeof connTimer.t.hasRef === "function" && connTimer.t.hasRef() === false, JSON.stringify(connTimer && { cleared: connTimer.cleared, ref: connTimer.t.hasRef?.() }));
+
+      // send：响应到达立即 clearTimeout + 定时器 unref
+      const s1 = c2.send("Runtime.evaluate", { expression: "1+1" });
+      const sendTimer = timerRecs.find((r) => r.ms === 5000);
+      check("CdpMini send 定时器 unref（未决时不阻止进程退出）", !!sendTimer && sendTimer.cleared === false && sendTimer.t.hasRef() === false, JSON.stringify(sendTimer && { cleared: sendTimer.cleared, ref: sendTimer.t.hasRef?.() }));
+      const req = JSON.parse(ws2.sent.at(-1));
+      ws2.emit("message", { data: JSON.stringify({ id: req.id, result: { value: 2 } }) });
+      const ev1 = await s1;
+      check("CdpMini send 响应后清理定时器并返回结果", ev1?.value === 2 && sendTimer.cleared === true, `value=${JSON.stringify(ev1)} cleared=${sendTimer.cleared}`);
+
+      // 主动 close：pending 立即 reject，不等 sendTimeoutMs
+      let closedCb = 0;
+      const c3 = new CdpMini("ws://fake/close", { sendTimeoutMs: 5000, onClose: () => closedCb++ });
+      const pOpen3 = c3.connect();
+      const ws3Inst = FakeWS.last;
+      ws3Inst.emit("open");
+      await pOpen3;
+      const s2 = c3.send("Page.captureScreenshot", {});
+      const pendingTimer = timerRecs.filter((r) => r.ms === 5000).at(-1);
+      const t0close = Date.now();
+      c3.close();
+      let err2 = null;
+      try { await s2; } catch (e) { err2 = e; }
+      check("CdpMini close 立即拒绝 pending 并清理其定时器", err2 && /ws closed/.test(err2.message) && Date.now() - t0close < 200 && pendingTimer.cleared === true && ws3Inst.closed === true && closedCb === 1, `${err2?.message} ${Date.now() - t0close}ms cleared=${pendingTimer.cleared} cb=${closedCb}`);
+
+      // 对端断开（非主动 close）：pending 立即 reject 并回调 onClose
+      let peerClosed = 0;
+      const c4 = new CdpMini("ws://fake/peer", { sendTimeoutMs: 5000, onClose: () => peerClosed++ });
+      const pOpen4 = c4.connect();
+      const ws4 = FakeWS.last;
+      ws4.emit("open");
+      await pOpen4;
+      const s3 = c4.send("Runtime.evaluate", {});
+      const t0peer = Date.now();
+      ws4.emit("close");
+      let err3 = null;
+      try { await s3; } catch (e) { err3 = e; }
+      check("CdpMini 对端 close 立即拒绝 pending（不挂到 sendTimeout）", err3 && /ws closed/.test(err3.message) && Date.now() - t0peer < 200 && peerClosed === 1, `${err3?.message} ${Date.now() - t0peer}ms cb=${peerClosed}`);
+    } finally {
+      globalThis.WebSocket = origWS;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+    }
+  }
+
   // 0. 模型目录
   const r0 = await fetch(base + "/v1/models");
   const j0 = await r0.json();
@@ -1273,6 +1379,323 @@ try {
     mock.silentWithToolCall = true;
   } else {
     check("对照组实例启动", false, "spawnInstance 失败");
+  }
+
+  // 28. SY-11：静默计时改 deadline/watchdog 后滚动刷新与超时语义保持不变
+  const instWatch = await spawnInstance(await freePort(), { SYGJ_TIMEOUT_MS: "700" });
+  if (instWatch) {
+    extraServers.push(instWatch.proc);
+    // 28a. 每 150ms 一片、共 8 片（约 1.2s > TIMEOUT 700ms）：事件持续刷新 deadline，不应被误杀
+    mock.slowChunks = { parts: ["a", "b", "c", "d", "e", "f", "g", "h"], intervalMs: 150, end: true };
+    const r28a = await fetch(instWatch.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "慢速分片" }] }),
+    });
+    const j28a = await r28a.json().catch(() => ({}));
+    check(
+      "watchdog：持续有事件时跨过 TIMEOUT_MS 仍正常完成",
+      r28a.status === 200 && j28a.choices?.[0]?.message?.content === "abcdefgh",
+      `${r28a.status} ${JSON.stringify(j28a).slice(0, 200)}`
+    );
+    // 28b. 推 3 片后静默（end:false）：应在最后一片后约 TIMEOUT_MS（+刻度粒度）触发 504 api_timeout
+    mock.slowChunks = { parts: ["x", "y", "z"], intervalMs: 100, end: false };
+    const t28 = Date.now();
+    const r28b = await fetch(instWatch.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "分片后静默" }] }),
+    });
+    const j28b = await r28b.json().catch(() => ({}));
+    const ms28 = Date.now() - t28;
+    // 最后一片约在 300ms，静默 700ms → 约 1000ms 后超时；上限留 800ms 给 tick 粒度与调度
+    check(
+      "watchdog：事件停止后在静默窗口到点超时（504）",
+      r28b.status === 504 && /等待生意管家回复超时/.test(j28b.error?.message || "") && j28b.error?.code === "504" && ms28 >= 850 && ms28 < 2600,
+      `${r28b.status} ${ms28}ms ${JSON.stringify(j28b).slice(0, 200)}`
+    );
+    mock.slowChunks = null;
+  } else {
+    check("watchdog 实例启动", false, "spawnInstance 失败");
+  }
+
+  // 29. SY-4：SSE 保活注释帧（工具期长时间静默时维持连接与客户端空闲计时）
+  const instKeep = await spawnInstance(await freePort(), {
+    SYGJ_SSE_KEEPALIVE_MS: "150",
+    SYGJ_TIMEOUT_MS: "1500",
+    SYGJ_TOOL_TIMEOUT_MS: "10000",
+  });
+  if (instKeep) {
+    extraServers.push(instKeep.proc);
+    // 29a. 工具静默 1s 期间应收到 : sygj-keepalive 注释帧，流正常收尾且不污染正文
+    mock.reply = "存活";
+    mock.toolSilentMs = 1000;
+    const r29 = await fetch(instKeep.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "keepalive" }] }),
+    });
+    const s29 = await sseCollect(r29);
+    check(
+      "SSE 静默期发送 : sygj-keepalive 注释帧（含 status/idle_ms）",
+      s29.comments.filter((c) => c.startsWith("sygj-keepalive")).length >= 3 &&
+        s29.comments.some((c) => {
+          try {
+            const j = JSON.parse(c.slice("sygj-keepalive".length));
+            return typeof j.status === "string" && typeof j.idle_ms === "number";
+          } catch {
+            return false;
+          }
+        }),
+      JSON.stringify(s29.comments).slice(0, 240)
+    );
+    check(
+      "keepalive 不污染正文/事件且以 [DONE] 正常收尾",
+      s29.text === "存活" && s29.done === true && s29.events.at(-1) === "[DONE]",
+      `text=${JSON.stringify(s29.text)} done=${s29.done}`
+    );
+    // 29b. ask.mjs --stream：空闲计时 700ms < 工具静默 1600ms，靠 keepalive 不中断并拿到结果
+    mock.reply = "工具完成";
+    mock.toolSilentMs = 1600;
+    const askStreamRes = await new Promise((resolve) => {
+      const t0 = Date.now();
+      const p = spawn(process.execPath, [path.join(ROOT, "ask.mjs"), "--stream", "hi"], {
+        cwd: ROOT,
+        env: { ...process.env, SYGJ_BASE: instKeep.base, SYGJ_TIMEOUT: "700", SYGJ_API_TOKEN: "" },
+      });
+      let out = "";
+      let err = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (err += d));
+      const killer = setTimeout(() => p.kill(), 10000);
+      p.on("close", (code) => {
+        clearTimeout(killer);
+        resolve({ code, out, err, ms: Date.now() - t0 });
+      });
+    });
+    check(
+      "ask.mjs --stream 在工具静默超过空闲超时时靠 keepalive 正常完成",
+      askStreamRes.code === 0 && askStreamRes.out.includes("工具完成") && !askStreamRes.err.includes("流式读取中断") && askStreamRes.ms > 1000,
+      `code=${askStreamRes.code} ms=${askStreamRes.ms} out=${JSON.stringify(askStreamRes.out.slice(0, 80))} err=${askStreamRes.err.slice(-160)}`
+    );
+    mock.toolSilentMs = 0;
+  } else {
+    check("keepalive 实例启动", false, "spawnInstance 失败");
+  }
+
+  // 30. SY-5：autoRespond 失败后立即释放非流式 HTTP 等待者（408 + 交互详情），不卡到交互超时拿 504
+  const instAutoFail = await spawnInstance(await freePort(), { SYGJ_AUTO_ANSWER: "自动回答" });
+  if (instAutoFail) {
+    extraServers.push(instAutoFail.proc);
+    mock.reply = "人工接管完成";
+    mock.ask = { requestId: "req-autofail-1", question: "自动失败测试？", options: [] };
+    mock.askSession = null;
+    mock.responds.length = 0;
+    mock.userQuestionFailures = 1;
+    const t30 = Date.now();
+    const r30 = await fetch(instAutoFail.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "触发自动应答失败" }] }),
+    });
+    const j30 = await r30.json().catch(() => ({}));
+    const ms30 = Date.now() - t30;
+    const sid30 = r30.headers.get("x-sygj-session");
+    check(
+      "autoRespond 失败后非流式立即返回 408（非 900s 后 504）且带交互详情",
+      r30.status === 408 &&
+        /等待交互应答/.test(j30.error?.message || "") &&
+        j30.sygj?.status === "waiting_interaction" &&
+        (j30.sygj?.interactions || []).some((i) => i.request_id === "req-autofail-1" && !i.answered) &&
+        ms30 < 3000,
+      `${r30.status} ${ms30}ms ${JSON.stringify(j30).slice(0, 260)}`
+    );
+    check(
+      "autoRespond 失败已尝试过上游一次并回滚为待人工应答",
+      mock.responds.filter((x) => x.kind === "userQuestion").length === 1,
+      JSON.stringify(mock.responds.map((x) => x.kind))
+    );
+    const t30mid = await (await fetch(instAutoFail.base + "/sygj/turn?session_id=" + sid30)).json().catch(() => ({}));
+    check("autoRespond 失败后轮次仍活跃等待人工应答", t30mid.status === "waiting_interaction", JSON.stringify(t30mid).slice(0, 200));
+    const r30resp = await fetch(instAutoFail.base + "/sygj/respond", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: sid30, request_id: "req-autofail-1", text: "人工回答" }),
+    });
+    const j30resp = await r30resp.json().catch(() => ({}));
+    check("人工接管应答成功（200）", r30resp.status === 200 && j30resp.ok === true, `${r30resp.status} ${JSON.stringify(j30resp).slice(0, 180)}`);
+    await sleep(400);
+    const t30end = await (await fetch(instAutoFail.base + "/sygj/turn?session_id=" + sid30)).json().catch(() => ({}));
+    check(
+      "人工接管后轮次完成并拿到结果",
+      t30end.status === "done" && t30end.text === "人工接管完成",
+      JSON.stringify({ status: t30end.status, text: t30end.text }).slice(0, 200)
+    );
+    mock.ask = null;
+    mock.askSession = null;
+    mock.userQuestionFailures = 0;
+    mock.responds.length = 0;
+  } else {
+    check("自动应答失败实例启动", false, "spawnInstance 失败");
+  }
+
+  // 31. SY-12：多条 system 合并 / history 字符预算 / 复用 session 不重发历史
+  // 31a. 多条 system 全部保留（按原顺序、空行连接），system 不混进 history
+  mock.reply = "多系统";
+  mock.prompts.length = 0;
+  const r31a = await chat({
+    messages: [
+      { role: "system", content: "指令A" },
+      { role: "system", content: [{ type: "text", text: "指令B" }] },
+      { role: "user", content: "第一问" },
+      { role: "assistant", content: "第一答" },
+      { role: "system", content: "指令C" },
+      { role: "user", content: "第二问" },
+    ],
+  });
+  const j31a = await r31a.json().catch(() => ({}));
+  const p31a = mock.prompts.at(-1);
+  check(
+    "多条 system 消息按顺序全部合并进当前 content",
+    r31a.status === 200 && p31a?.content === "[系统指令] 指令A\n\n指令B\n\n指令C\n\n第二问",
+    `${r31a.status} ${JSON.stringify(p31a?.content).slice(0, 200)}`
+  );
+  check(
+    "system 不混进 history，history 仍只含 user/assistant",
+    Array.isArray(p31a?.history) && p31a.history.length === 2 && p31a.history[0].content === "第一问" && p31a.history[1].content === "第一答",
+    JSON.stringify(p31a?.history)
+  );
+
+  // 31b. 显式复用 session（header 或 body session_id）：默认不再重发 messages 历史
+  mock.prompts.length = 0;
+  const r31b = await chat(
+    {
+      messages: [
+        { role: "user", content: "旧问题" },
+        { role: "assistant", content: "旧回答" },
+        { role: "user", content: "新问题" },
+      ],
+    },
+    { "x-sygj-session": "reuse-no-history-1" }
+  );
+  const j31b = await r31b.json().catch(() => ({}));
+  const p31b = mock.prompts.at(-1);
+  check(
+    "x-sygj-session 复用：默认不重发历史，只发当前 user",
+    r31b.status === 200 && p31b?.content === "新问题" && (p31b?.history?.length || 0) === 0,
+    `${r31b.status} content=${JSON.stringify(p31b?.content)} history=${JSON.stringify(p31b?.history)}`
+  );
+  const r31c = await chat({
+    session_id: "reuse-no-history-2",
+    messages: [
+      { role: "user", content: "旧问题2" },
+      { role: "assistant", content: "旧回答2" },
+      { role: "user", content: "新问题2" },
+    ],
+  });
+  const j31c = await r31c.json().catch(() => ({}));
+  const p31c = mock.prompts.at(-1);
+  check(
+    "body session_id 复用：默认不重发历史",
+    r31c.status === 200 && p31c?.content === "新问题2" && (p31c?.history?.length || 0) === 0,
+    `${r31c.status} content=${JSON.stringify(p31c?.content)} history=${JSON.stringify(p31c?.history)}`
+  );
+
+  // 31d. history 字符预算（总 1000 / 单条 300）与 SYGJ_REUSE_SESSION_HISTORY=1 开关
+  const instHist = await spawnInstance(await freePort(), {
+    SYGJ_HISTORY_MAX_CHARS: "1000",
+    SYGJ_HISTORY_ITEM_MAX_CHARS: "300",
+    SYGJ_REUSE_SESSION_HISTORY: "1",
+  });
+  if (instHist) {
+    extraServers.push(instHist.proc);
+    const pad = (tag, len) => tag + "x".repeat(len - tag.length);
+    mock.reply = "预算";
+    mock.prompts.length = 0;
+    const r31d = await fetch(instHist.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: pad("m1:", 300) },
+          { role: "assistant", content: pad("m2:", 300) },
+          { role: "user", content: "m3:" + "y".repeat(800) },
+          { role: "assistant", content: pad("m4:", 300) },
+          { role: "user", content: "最后" },
+        ],
+      }),
+    });
+    const j31d = await r31d.json().catch(() => ({}));
+    const h31 = mock.prompts.at(-1)?.history || [];
+    const total31 = h31.reduce((n, x) => n + x.content.length, 0);
+    check(
+      "history 单条超上限截断并加标记（300 + …[截断]）",
+      h31.length === 3 &&
+        h31[0].content.startsWith("m2:") &&
+        h31[1].content.startsWith("m3:") &&
+        h31[1].content.length === 305 &&
+        h31[1].content.endsWith("…[截断]") &&
+        h31[2].content.startsWith("m4:"),
+      JSON.stringify(h31.map((x) => ({ role: x.role, len: x.content.length, head: x.content.slice(0, 4), tail: x.content.slice(-5) })))
+    );
+    check(
+      "history 总字符预算内从最近往前保留、更早条目整条丢弃",
+      r31d.status === 200 && h31.length === 3 && total31 <= 1000 && h31[0].content.length === 300 && h31[2].content.length === 300,
+      `${r31d.status} total=${total31} len=${h31.length} ${JSON.stringify(j31d).slice(0, 120)}`
+    );
+
+    // 原生端点 /sygj/prompt 的 history 同样受预算约束
+    mock.prompts.length = 0;
+    const r31e = await fetch(instHist.base + "/sygj/prompt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        content: "原生预算",
+        history: [
+          { role: "user", content: pad("h1:", 300) },
+          { role: "assistant", content: pad("h2:", 300) },
+          { role: "user", content: pad("h3:", 300) },
+          { role: "assistant", content: "z".repeat(900) },
+        ],
+      }),
+    });
+    const j31e = await r31e.json().catch(() => ({}));
+    const nh31 = mock.prompts.at(-1)?.history || [];
+    const nTotal31 = nh31.reduce((n, x) => n + x.content.length, 0);
+    check(
+      "原生端点 history 同样受单条/总字符预算约束",
+      r31e.status === 200 &&
+        nh31.length === 3 &&
+        nh31[0].content.startsWith("h2:") &&
+        nh31[1].content.startsWith("h3:") &&
+        nh31[2].content.length === 305 &&
+        nh31[2].content.endsWith("…[截断]") &&
+        nTotal31 <= 1000,
+      `${r31e.status} len=${nh31.length} total=${nTotal31} ${JSON.stringify(j31e).slice(0, 120)}`
+    );
+
+    // SYGJ_REUSE_SESSION_HISTORY=1：显式复用 session 时恢复重发历史
+    mock.prompts.length = 0;
+    const r31f = await fetch(instHist.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-sygj-session": "reuse-with-history-1" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: "旧" },
+          { role: "assistant", content: "旧答" },
+          { role: "user", content: "新" },
+        ],
+      }),
+    });
+    const j31f = await r31f.json().catch(() => ({}));
+    const p31f = mock.prompts.at(-1);
+    check(
+      "SYGJ_REUSE_SESSION_HISTORY=1 时复用 session 仍重发历史",
+      r31f.status === 200 && p31f?.content === "新" && p31f?.history?.length === 2 && p31f.history[0].content === "旧",
+      `${r31f.status} ${JSON.stringify(p31f?.history)} ${JSON.stringify(j31f).slice(0, 120)}`
+    );
+  } else {
+    check("history 预算实例启动", false, "spawnInstance 失败");
   }
 } catch (e) {
   state.fail++;

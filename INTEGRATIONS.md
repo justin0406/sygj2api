@@ -199,7 +199,8 @@ node "D:\AI Projects\sygj2api\ask.mjs" "读一下 data.csv 的结构"
 # 第二次带上它，或直接重发完整上下文
 ```
 
-要带上下文更简单的方式是重发完整 `messages`（网关会自动转成上游 `history`）：
+要带上下文更简单的方式是重发完整 `messages`（网关会自动转成上游 `history`；仅在**不传 session** 新开会话时生效——
+显式复用 `session_id` / `x-sygj-session` 时上游会话已有上下文，默认不再重发 `messages` 历史，确需重发设 `SYGJ_REUSE_SESSION_HISTORY=1`）：
 
 ```json
 {"messages":[
