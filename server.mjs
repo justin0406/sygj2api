@@ -87,6 +87,9 @@ const HISTORY_ITEM_MAX_CHARS = numConfig("SYGJ_HISTORY_ITEM_MAX_CHARS", process.
 const REUSE_SESSION_HISTORY = /^(1|true|yes)$/i.test(String(process.env.SYGJ_REUSE_SESSION_HISTORY || "").trim());
 // 取消确认时限：发出 session.cancel 后等旧轮终态的最长时间，期间同 session 不允许开新轮（防止迟到事件串轮）。
 const CANCEL_GRACE_MS = numConfig("SYGJ_CANCEL_GRACE_MS", process.env.SYGJ_CANCEL_GRACE_MS || "", 10000);
+// 取消保守窗口（SY-13）：取消 ack 后继续等待旧轮终态的最长时间；终态到达可提前放开，硬上限仍为 CANCEL_GRACE_MS。
+// 默认 3000ms 偏保守（旧轮迟到事件可能没有 traceId）；设为 0 恢复「ack 即放开」旧语义。
+const CANCEL_DRAIN_MS = numConfig("SYGJ_CANCEL_DRAIN_MS", process.env.SYGJ_CANCEL_DRAIN_MS || "", 3000, 0);
 // 全局活跃轮次上限：生意管家是单窗口执行体，过多并发只会互相拖垮。
 const MAX_ACTIVE_TURNS = numConfig("SYGJ_MAX_ACTIVE_TURNS", process.env.SYGJ_MAX_ACTIVE_TURNS || "", 8);
 // CDP 心跳：定期 evaluate 一个平凡表达式探活，检测半开连接（应用被强杀/网络栈僵住）。
@@ -142,6 +145,7 @@ const config = {
   toolTimeoutMs: TOOL_TIMEOUT_MS,
   watchdogTickMs: WATCHDOG_TICK_MS,
   cancelGraceMs: CANCEL_GRACE_MS,
+  cancelDrainMs: CANCEL_DRAIN_MS,
   maxActiveTurns: MAX_ACTIVE_TURNS,
   autoAnswer: AUTO_ANSWER,
   autoApprove: AUTO_APPROVE,
