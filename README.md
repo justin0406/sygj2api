@@ -159,10 +159,14 @@ node server.mjs --port 8787
 
 **跨轮隔离**：网关给每轮分配 `turn_id` 并作为 `traceId` 传给上游；只接受带本轮 trace 或本轮 `sessionStart` 之后的事件，旧轮的迟到分片/结束事件会被丢弃。同一 session 的并发仍返回 409。
 
-**多轮会话**：OpenAI 客户端每次都会重发完整 `messages`，本网关会把这些历史转成生意管家的
-`session.prompt.history`（`[{role, content}]`，取最近 40 条）一起发过去，所以上下文能延续。
+**多轮会话**：不传 session 时（每次新开生意管家会话），OpenAI 客户端每次重发的完整 `messages` 历史会转成
+`session.prompt.history`（`[{role, content}]`，取最近 40 条）一起发过去，所以上下文能延续。历史有字符预算：
+总字符 `SYGJ_HISTORY_MAX_CHARS`（默认 100000）、单条 `SYGJ_HISTORY_ITEM_MAX_CHARS`（默认 20000），超出单条截断并加 `…[截断]`，
+总预算从最近往前保留、更早的整条丢弃（避免超长历史/单条几 MB 直接塞给上游）。
 响应头 `x-sygj-session` 给出本次会话 id；把该值放进下次请求的 `x-sygj-session` 头（或请求体 `session_id`）
-可复用同一个生意管家会话；不传则每次新开一个。`session_id` 只允许 `[A-Za-z0-9_-]{1,64}`，非法值返回 400（不再静默清洗成空串）。
+可复用同一个生意管家会话。**显式复用 session 时上游会话自身已有上下文，默认不再重发 `messages` 历史**
+（避免重复上下文与额外 token；如确需旧行为设 `SYGJ_REUSE_SESSION_HISTORY=1`）；不传 session 则每次新开一个。
+`session_id` 只允许 `[A-Za-z0-9_-]{1,64}`，非法值返回 400（不再静默清洗成空串）。
 
 ```bat
 curl -s http://127.0.0.1:8787/v1/chat/completions ^
@@ -170,7 +174,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
   -d "{\"model\":\"advanced\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"
 ```
 
-系统提示词：`messages` 里的 `system` 消息会以 `[系统指令] ...` 前缀拼进用户消息（生意管家的系统提示词是它自己的，不覆盖）。
+系统提示词：`messages` 里的**所有** `system` 消息按原顺序以空行连接合并，再以 `[系统指令] ...` 前缀拼进用户消息（不再只取第一条；生意管家的系统提示词是它自己的，不覆盖）。
 
 **工作目录**：不传时自动使用生意管家设置里的全局工作目录（`config.get().workDir`）。
 想给某个请求指定（比如让它读写某个项目目录），传 `work_dir` 字段：
@@ -192,7 +196,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
  "history":[{"role":"user","content":"上一轮的问题"},{"role":"assistant","content":"上一轮的回答"}]}
 ```
 
-`history` 可选，用于带上下文；`wait:false` 时返回 202 `{session_id,turn_id,status:"accepted",poll}`（适合异步触发）；
+`history` 可选，用于带上下文（同样套用上面的 40 条 / 总字符 `/…[截断]` 预算）；`wait:false` 时返回 202 `{session_id,turn_id,status:"accepted",poll}`（适合异步触发）；
 其它情况等本轮完成后返回 `{session_id,turn_id,run_id,trace_id,status,content,usage,latency_ms,interactions}`。
 
 ### 调试端点（默认关闭）
@@ -254,6 +258,9 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `SYGJ_WORKDIR` / `--workdir` | 空 | 默认工作目录覆盖：所有未显式指定 work_dir 的请求都用它（优先级：请求 > 此变量 > 生意管家全局配置）。`start-sygj2api.cmd` 默认设为项目目录 |
 | `SYGJ_STREAM_THINKING` | 1 | =0 关闭 SSE 的 `reasoning_content` 思考流 |
 | `SYGJ_SSE_KEEPALIVE_MS` | 15000 | SSE 注释心跳 `: sygj-keepalive` 间隔（毫秒）；=0 关闭 |
+| `SYGJ_HISTORY_MAX_CHARS` | 100000 | 会话历史总字符预算（从最近往前保留，超出丢弃更早的整条）；=0 不限制 |
+| `SYGJ_HISTORY_ITEM_MAX_CHARS` | 20000 | 单条历史字符上限（超出截断并加 `…[截断]`）；=0 不限制 |
+| `SYGJ_REUSE_SESSION_HISTORY` | 0 | =1 时显式复用 session 仍重发 `messages` 历史（默认不重发） |
 | `SYGJ_AUTO_ANSWER` | 空 | 非空时自动以该文本应答上游提问（无人值守；谨慎开启）。**`start-sygj2api.cmd` 默认已设置**，见「启动 / 停止」警示 |
 | `SYGJ_AUTO_APPROVE` / `--auto-approve` | 0 | =1 时自动批准权限请求（谨慎开启）。**`start-sygj2api.cmd` 默认已注入 `--auto-approve`**，见「启动 / 停止」警示 |
 | `SYGJ_ALLOW_ORIGIN` | 空 | 允许的浏览器 Origin（逗号分隔）。默认拒绝一切带 Origin 的请求 |

@@ -1538,6 +1538,165 @@ try {
   } else {
     check("自动应答失败实例启动", false, "spawnInstance 失败");
   }
+
+  // 31. SY-12：多条 system 合并 / history 字符预算 / 复用 session 不重发历史
+  // 31a. 多条 system 全部保留（按原顺序、空行连接），system 不混进 history
+  mock.reply = "多系统";
+  mock.prompts.length = 0;
+  const r31a = await chat({
+    messages: [
+      { role: "system", content: "指令A" },
+      { role: "system", content: [{ type: "text", text: "指令B" }] },
+      { role: "user", content: "第一问" },
+      { role: "assistant", content: "第一答" },
+      { role: "system", content: "指令C" },
+      { role: "user", content: "第二问" },
+    ],
+  });
+  const j31a = await r31a.json().catch(() => ({}));
+  const p31a = mock.prompts.at(-1);
+  check(
+    "多条 system 消息按顺序全部合并进当前 content",
+    r31a.status === 200 && p31a?.content === "[系统指令] 指令A\n\n指令B\n\n指令C\n\n第二问",
+    `${r31a.status} ${JSON.stringify(p31a?.content).slice(0, 200)}`
+  );
+  check(
+    "system 不混进 history，history 仍只含 user/assistant",
+    Array.isArray(p31a?.history) && p31a.history.length === 2 && p31a.history[0].content === "第一问" && p31a.history[1].content === "第一答",
+    JSON.stringify(p31a?.history)
+  );
+
+  // 31b. 显式复用 session（header 或 body session_id）：默认不再重发 messages 历史
+  mock.prompts.length = 0;
+  const r31b = await chat(
+    {
+      messages: [
+        { role: "user", content: "旧问题" },
+        { role: "assistant", content: "旧回答" },
+        { role: "user", content: "新问题" },
+      ],
+    },
+    { "x-sygj-session": "reuse-no-history-1" }
+  );
+  const j31b = await r31b.json().catch(() => ({}));
+  const p31b = mock.prompts.at(-1);
+  check(
+    "x-sygj-session 复用：默认不重发历史，只发当前 user",
+    r31b.status === 200 && p31b?.content === "新问题" && (p31b?.history?.length || 0) === 0,
+    `${r31b.status} content=${JSON.stringify(p31b?.content)} history=${JSON.stringify(p31b?.history)}`
+  );
+  const r31c = await chat({
+    session_id: "reuse-no-history-2",
+    messages: [
+      { role: "user", content: "旧问题2" },
+      { role: "assistant", content: "旧回答2" },
+      { role: "user", content: "新问题2" },
+    ],
+  });
+  const j31c = await r31c.json().catch(() => ({}));
+  const p31c = mock.prompts.at(-1);
+  check(
+    "body session_id 复用：默认不重发历史",
+    r31c.status === 200 && p31c?.content === "新问题2" && (p31c?.history?.length || 0) === 0,
+    `${r31c.status} content=${JSON.stringify(p31c?.content)} history=${JSON.stringify(p31c?.history)}`
+  );
+
+  // 31d. history 字符预算（总 1000 / 单条 300）与 SYGJ_REUSE_SESSION_HISTORY=1 开关
+  const instHist = await spawnInstance(await freePort(), {
+    SYGJ_HISTORY_MAX_CHARS: "1000",
+    SYGJ_HISTORY_ITEM_MAX_CHARS: "300",
+    SYGJ_REUSE_SESSION_HISTORY: "1",
+  });
+  if (instHist) {
+    extraServers.push(instHist.proc);
+    const pad = (tag, len) => tag + "x".repeat(len - tag.length);
+    mock.reply = "预算";
+    mock.prompts.length = 0;
+    const r31d = await fetch(instHist.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: pad("m1:", 300) },
+          { role: "assistant", content: pad("m2:", 300) },
+          { role: "user", content: "m3:" + "y".repeat(800) },
+          { role: "assistant", content: pad("m4:", 300) },
+          { role: "user", content: "最后" },
+        ],
+      }),
+    });
+    const j31d = await r31d.json().catch(() => ({}));
+    const h31 = mock.prompts.at(-1)?.history || [];
+    const total31 = h31.reduce((n, x) => n + x.content.length, 0);
+    check(
+      "history 单条超上限截断并加标记（300 + …[截断]）",
+      h31.length === 3 &&
+        h31[0].content.startsWith("m2:") &&
+        h31[1].content.startsWith("m3:") &&
+        h31[1].content.length === 305 &&
+        h31[1].content.endsWith("…[截断]") &&
+        h31[2].content.startsWith("m4:"),
+      JSON.stringify(h31.map((x) => ({ role: x.role, len: x.content.length, head: x.content.slice(0, 4), tail: x.content.slice(-5) })))
+    );
+    check(
+      "history 总字符预算内从最近往前保留、更早条目整条丢弃",
+      r31d.status === 200 && h31.length === 3 && total31 <= 1000 && h31[0].content.length === 300 && h31[2].content.length === 300,
+      `${r31d.status} total=${total31} len=${h31.length} ${JSON.stringify(j31d).slice(0, 120)}`
+    );
+
+    // 原生端点 /sygj/prompt 的 history 同样受预算约束
+    mock.prompts.length = 0;
+    const r31e = await fetch(instHist.base + "/sygj/prompt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        content: "原生预算",
+        history: [
+          { role: "user", content: pad("h1:", 300) },
+          { role: "assistant", content: pad("h2:", 300) },
+          { role: "user", content: pad("h3:", 300) },
+          { role: "assistant", content: "z".repeat(900) },
+        ],
+      }),
+    });
+    const j31e = await r31e.json().catch(() => ({}));
+    const nh31 = mock.prompts.at(-1)?.history || [];
+    const nTotal31 = nh31.reduce((n, x) => n + x.content.length, 0);
+    check(
+      "原生端点 history 同样受单条/总字符预算约束",
+      r31e.status === 200 &&
+        nh31.length === 3 &&
+        nh31[0].content.startsWith("h2:") &&
+        nh31[1].content.startsWith("h3:") &&
+        nh31[2].content.length === 305 &&
+        nh31[2].content.endsWith("…[截断]") &&
+        nTotal31 <= 1000,
+      `${r31e.status} len=${nh31.length} total=${nTotal31} ${JSON.stringify(j31e).slice(0, 120)}`
+    );
+
+    // SYGJ_REUSE_SESSION_HISTORY=1：显式复用 session 时恢复重发历史
+    mock.prompts.length = 0;
+    const r31f = await fetch(instHist.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-sygj-session": "reuse-with-history-1" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: "旧" },
+          { role: "assistant", content: "旧答" },
+          { role: "user", content: "新" },
+        ],
+      }),
+    });
+    const j31f = await r31f.json().catch(() => ({}));
+    const p31f = mock.prompts.at(-1);
+    check(
+      "SYGJ_REUSE_SESSION_HISTORY=1 时复用 session 仍重发历史",
+      r31f.status === 200 && p31f?.content === "新" && p31f?.history?.length === 2 && p31f.history[0].content === "旧",
+      `${r31f.status} ${JSON.stringify(p31f?.history)} ${JSON.stringify(j31f).slice(0, 120)}`
+    );
+  } else {
+    check("history 预算实例启动", false, "spawnInstance 失败");
+  }
 } catch (e) {
   state.fail++;
   console.log("FAIL  测试脚本异常: " + (e?.stack || e));

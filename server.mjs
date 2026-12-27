@@ -80,6 +80,11 @@ const WATCHDOG_TICK_MS = Math.max(20, Math.min(1000, Math.floor(Math.min(TIMEOUT
 // SSE 注释心跳间隔（毫秒；0 关闭）。工具执行期上游可静默最长 TOOL_TIMEOUT_MS（900s），
 // 而 ask.mjs --stream 默认 600s 无数据即判空闲超时；心跳让连接与客户端计时器保持活跃（SY-4）。
 const SSE_KEEPALIVE_MS = numConfig("SYGJ_SSE_KEEPALIVE_MS", process.env.SYGJ_SSE_KEEPALIVE_MS || "", 15000, 0);
+// 历史预算（SY-12）：总字符上限 + 单条上限（0 = 不限制）。从最近往前保留，超出单条截断并加标记。
+const HISTORY_MAX_CHARS = numConfig("SYGJ_HISTORY_MAX_CHARS", process.env.SYGJ_HISTORY_MAX_CHARS || "", 100000, 0);
+const HISTORY_ITEM_MAX_CHARS = numConfig("SYGJ_HISTORY_ITEM_MAX_CHARS", process.env.SYGJ_HISTORY_ITEM_MAX_CHARS || "", 20000, 0);
+// 显式复用 session 时默认不再重发 messages 历史（上游会话自身已有上下文）；=1 恢复旧行为（总是重发）。
+const REUSE_SESSION_HISTORY = /^(1|true|yes)$/i.test(String(process.env.SYGJ_REUSE_SESSION_HISTORY || "").trim());
 // 取消确认时限：发出 session.cancel 后等旧轮终态的最长时间，期间同 session 不允许开新轮（防止迟到事件串轮）。
 const CANCEL_GRACE_MS = numConfig("SYGJ_CANCEL_GRACE_MS", process.env.SYGJ_CANCEL_GRACE_MS || "", 10000);
 // 全局活跃轮次上限：生意管家是单窗口执行体，过多并发只会互相拖垮。
@@ -1532,6 +1537,27 @@ function sseSend(res, obj) {
   res.write(`data: ${typeof obj === "string" ? obj : JSON.stringify(obj)}\n\n`);
 }
 
+/**
+ * history 字符预算：从最近往前保留，单条超 itemMax 截断并加标记，总字符超 maxChars 丢弃更早条目
+ * （最近一条自身就超总预算时截断到 budget）。maxChars / itemMax 为 0 表示不限制。
+ */
+function budgetHistory(list, maxChars = HISTORY_MAX_CHARS, itemMax = HISTORY_ITEM_MAX_CHARS) {
+  const marker = "…[截断]";
+  const out = [];
+  let total = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    let text = String(list[i].content ?? "");
+    if (itemMax > 0 && text.length > itemMax) text = text.slice(0, itemMax) + marker;
+    if (maxChars > 0 && total + text.length > maxChars) {
+      if (out.length) break;
+      text = text.slice(0, Math.max(0, maxChars - marker.length)) + marker;
+    }
+    out.push({ role: list[i].role, content: text });
+    total += text.length;
+  }
+  return out.reverse();
+}
+
 /** 把 OpenAI 的 messages 转成生意管家的 history（不含最后一条 user）。 */
 function buildHistory(messages, lastUser) {
   const idx = messages.lastIndexOf(lastUser);
@@ -1543,8 +1569,8 @@ function buildHistory(messages, lastUser) {
     if (!text) continue;
     history.push({ role: m.role, content: text });
   }
-  // 生意管家自身的会话历史通常不会很长，这里只保留最近 40 条，避免超长 prompt。
-  return history.slice(-40);
+  // 只保留最近 40 条，再按总字符/单条预算从最近向前裁剪，避免超长历史直接塞给上游。
+  return budgetHistory(history.slice(-40));
 }
 
 /** 客户端提前断开：本轮已无人接收，及时中止上游，别让生意管家空跑。 */
@@ -1582,18 +1608,22 @@ async function handleChatCompletions(req, res, body) {
   const lastUser = userMsgs[userMsgs.length - 1];
   if (!lastUser) return json(res, 400, errBody("缺少 role=user 的消息", "invalid_request_error"));
   let content = messageText(lastUser).trim();
-  const systemMsg = messages.find((m) => m.role === "system");
-  if (systemMsg) {
-    const sys = messageText(systemMsg).trim();
-    if (sys) content = `[系统指令] ${sys}\n\n${content}`;
-  }
+  // 合并全部 system 消息（按原顺序，空段丢弃，以空行分隔），不再只取第一条（SY-12）。
+  const sys = messages
+    .filter((m) => m.role === "system")
+    .map((m) => messageText(m).trim())
+    .filter(Boolean)
+    .join("\n\n");
+  if (sys) content = `[系统指令] ${sys}\n\n${content}`;
   if (!content) return json(res, 400, errBody("user 消息内容为空", "invalid_request_error"));
 
-  const sessionId = resolveSessionId(body.session_id || req.headers["x-sygj-session"]);
+  const explicitSession = body.session_id || req.headers["x-sygj-session"];
+  const sessionId = resolveSessionId(explicitSession);
   if (sessionId === null) {
     return json(res, 400, errBody("session_id 只能包含字母、数字、下划线和连字符，长度 1~64", "invalid_request_error"));
   }
-  const history = buildHistory(messages, lastUser);
+  // 显式复用 session 时上游会话自身已有上下文，默认不重发 messages 历史（SY-12）。
+  const history = explicitSession && !REUSE_SESSION_HISTORY ? [] : buildHistory(messages, lastUser);
   const workDir = String(body.work_dir || req.headers["x-sygj-workdir"] || "").trim();
   const stream = body.stream === true;
   const model = body.model || "advanced";
@@ -1791,10 +1821,12 @@ async function handleNativePrompt(req, res, body) {
     return json(res, 400, errBody("session_id 只能包含字母、数字、下划线和连字符，长度 1~64", "invalid_request_error"));
   }
   const history = Array.isArray(body.history)
-    ? body.history
-        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
-        .map((m) => ({ role: m.role, content: m.content }))
-        .slice(-40)
+    ? budgetHistory(
+        body.history
+          .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
+          .map((m) => ({ role: m.role, content: m.content }))
+          .slice(-40)
+      )
     : undefined;
   const wait = body.wait !== false;
   const workDir = String(body.work_dir || req.headers["x-sygj-workdir"] || "").trim();
