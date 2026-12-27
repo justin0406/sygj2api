@@ -6,9 +6,9 @@
 // 的 onNotification tap（ipcRenderer.on 是追加监听，不会顶掉网关的桥），触发一次真实
 // 提问轮次，把页面侧收到的每个 method 原样打印出来。
 //
-// 用法：node probe_ask.mjs [--base http://127.0.0.1:8787] [--wait 120]
+// 用法：node tools/recon/probe_ask.mjs [--base http://127.0.0.1:8787] [--wait 120]（一次性诊断，已归档）
 // 跑完自动卸载 tap。消耗一次真实模型额度。
-import { listTargets, pickSygjPage, CdpMini } from "./lib/cdp-mini.mjs";
+import { listTargets, pickSygjPage, CdpMini } from "../../lib/cdp-mini.mjs";
 
 const PORT = Number(process.env.SYGJ_CDP_PORT || 9222);
 const argv = process.argv.slice(2);
