@@ -58,8 +58,8 @@ async function req(path, init = {}) {
   }
 }
 
-const getJson = async (path) => {
-  const { res, ttfb } = await req(path);
+const getJson = async (path, useAuth = false) => {
+  const { res, ttfb } = await req(path, useAuth ? { headers: headers() } : {});
   const body = await res.json().catch(() => ({}));
   return { status: res.status, body, headers: res.headers, ttfb };
 };
@@ -83,9 +83,9 @@ if (EXTRA) {
 console.log(`活体冒烟测试 → ${base}（单请求超时 ${TIMEOUT}ms）\n`);
 
 try {
-  // 0. 健康检查：CDP 必须已连上生意管家页面
-  const h = await getJson("/sygj/health");
-  check("/sygj/health 返回 200", h.status === 200, `${h.status} ${JSON.stringify(h.body).slice(0, 200)}`);
+  // 0. 健康检查：CDP 必须已连上生意管家页面（完整诊断走鉴权后的 /sygj/status）
+  const h = await getJson("/sygj/status", true);
+  check("/sygj/status 返回 200", h.status === 200, `${h.status} ${JSON.stringify(h.body).slice(0, 200)}`);
   check("CDP 已连接生意管家页面", h.body?.ok === true && h.body?.cdp?.connected === true, JSON.stringify(h.body?.cdp));
   if (h.body?.ok !== true) {
     console.log("\n网关未就绪，后续测试无意义，退出。请先运行 start-agent-hub.cmd 与 start-sygj2api.cmd");
@@ -322,7 +322,11 @@ async function runExtra() {
       console.log("独立实例未启动：\n" + instLog);
       process.exit(1);
     }
-    const h = await xget(BASE, "/health");
+    let h = await xget(BASE, "/sygj/status");
+    for (let i = 0; i < 60 && !(h.status === 200 && h.body?.ok === true); i++) {
+      await sleep(150);
+      h = await xget(BASE, "/sygj/status");
+    }
     check("独立实例连上真实生意管家", h.body?.ok === true, JSON.stringify(h.body).slice(0, 240));
     if (h.body?.ok !== true) {
       console.log("网关未连上 AgentHub，后续无意义，退出。");

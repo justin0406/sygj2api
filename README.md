@@ -5,7 +5,7 @@
 
 - 服务地址：`http://127.0.0.1:8787`
 - 兼容端点：`POST /v1/chat/completions`（JSON + SSE 流式）、`GET /v1/models`
-- 原生端点：`POST /sygj/prompt`、`GET /sygj/health`、`GET /sygj/targets`
+- 原生端点：`POST /sygj/prompt`、`GET /sygj/health`、`GET /sygj/status`（需鉴权）、`GET /sygj/targets`
 - 零依赖：只要求 Node 22（内置 `http` / `fetch` / `WebSocket`），不装任何 npm 包
 
 ## 原理（一句话）
@@ -48,7 +48,7 @@ JSON-RPC 通道（`session.prompt`、`config.update`、`cron.*`、`memory.*` …
 > **关闭方法**：改用下面的手动启动（不带 `--auto-approve`、不设 `SYGJ_AUTO_ANSWER`）；
 > 或编辑 `start-sygj2api.cmd`，删除标记 `[AUTO-1/2]` 的 `set "SYGJ_AUTO_ANSWER=..."` 行，
 > 并从标记 `[AUTO-2/2]` 的 `ArgumentList` 中移除 `'--auto-approve'`。
-> 运行后可用 `GET /health` 的 `auto_approve` 字段核实实际状态。
+> 运行后可用 `GET /sygj/status` 的 `auto_approve` 字段核实实际状态（设了 `SYGJ_API_TOKEN` 需带鉴权头）。
 
 ```bat
 start-sygj2api.cmd
@@ -88,7 +88,7 @@ node server.mjs --port 8787
 ```
 
 注意：**界面展示名 ≠ 内部 id**——界面里的「Qwen3.8-Max」内部 id 是 `advanced`，「均衡」是 `balanced`。
-内部辅助/审批模型（`internal-general` 等）不在 `/v1/models` 里，调试端点 `GET /sygj/models` 可看完整分组。
+内部辅助/审批模型（`internal-general` 等）不在 `/v1/models` 里；调试端点 `GET /sygj/models`（需 `SYGJ_DEBUG=1`，设了 token 需鉴权）可看完整分组。
 
 `model` 参数**仍然只回显**：实际用哪个模型由生意管家当前选择决定。按请求切模型需要复刻它的会话级
 `config.update` payload（内部含 consumerKey，尚未打通），见 README「限制」。
@@ -197,7 +197,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 ### 调试端点（默认关闭）
 
 这些端点的能力等价于「在生意管家页面执行任意 JS / 写任意 PNG」，所以**默认不注册（404）**。
-需要时设置 `SYGJ_DEBUG=1`；其中 `eval` / `shot` / `selftest` 还**必须**同时设 `SYGJ_API_TOKEN=<token>`（`targets` 只读，不需要 token）：
+需要时设置 `SYGJ_DEBUG=1`；其中 `eval` / `shot` / `selftest` 还**必须**同时设 `SYGJ_API_TOKEN=<token>`（`models` / `targets` 只读，不要求 token；设了 token 后仍走统一鉴权）：
 
 | 端点 | 作用 |
 |---|---|
@@ -205,6 +205,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `POST /sygj/shot` `{"file":"shot.png"}` | 截生意管家窗口到 `./shots/`（文件名只允许 `[A-Za-z0-9_-]{1,64}.png`） |
 | `POST /sygj/selftest` `{"prompt":"..."}` | 服务内部直接跑一轮完整对话，用于验证链路 |
 | `GET /sygj/targets` | 列出 CDP 可见的页面 target（只依赖 `SYGJ_DEBUG=1`，不要求 token） |
+| `GET /sygj/models` | 完整模型目录（含 internal 分组；只依赖 `SYGJ_DEBUG=1`，只读不要求 token） |
 
 排查类端点（默认开启，但设置 token 后需带鉴权）：
 
@@ -220,7 +221,16 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 ### GET /health
 
 ```json
-{"ok":true,"service":"sygj2api/0.3.0","cdp":{"host":"127.0.0.1","port":9222,"connected":true,
+{"ok":true,"service":"sygj2api/0.3.0","cdp":{"connected":true}}
+```
+
+只读服务缓存的连接状态（**不触发 CDP 连接/重连**，毫秒级返回）；未鉴权只返回 `ok` / `service` / `cdp.connected`（`ok=true` 要求 CDP 已连接且页面桥就绪，否则 503）。`/sygj/health` 同义。
+
+完整诊断在鉴权后的 `GET /sygj/status`（设了 `SYGJ_API_TOKEN` 需带鉴权头；同样只读缓存状态、不阻塞，未就绪返回 503）：
+
+```json
+{"ok":true,"service":"sygj2api/0.3.0","pid":12345,
+ "cdp":{"host":"127.0.0.1","port":9222,"connected":true,
  "page":{"url":"sygj://sygj.taobao.com/chat/...","title":"生意管家"}},"active_turns":[],"draining_sessions":[],
  "auto_approve":false,"timeout_ms":300000,"interaction_timeout_ms":900000,"debug_endpoints":false}
 ```
@@ -245,7 +255,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `SYGJ_AUTO_ANSWER` | 空 | 非空时自动以该文本应答上游提问（无人值守；谨慎开启）。**`start-sygj2api.cmd` 默认已设置**，见「启动 / 停止」警示 |
 | `SYGJ_AUTO_APPROVE` / `--auto-approve` | 0 | =1 时自动批准权限请求（谨慎开启）。**`start-sygj2api.cmd` 默认已注入 `--auto-approve`**，见「启动 / 停止」警示 |
 | `SYGJ_ALLOW_ORIGIN` | 空 | 允许的浏览器 Origin（逗号分隔）。默认拒绝一切带 Origin 的请求 |
-| `SYGJ_DEBUG` | 0 | =1 时启用调试端点（`eval`/`shot`/`selftest` 还需设置 `SYGJ_API_TOKEN`） |
+| `SYGJ_DEBUG` | 0 | =1 时启用调试端点（`eval`/`shot`/`selftest` 还需设置 `SYGJ_API_TOKEN`；`models`/`targets` 只读） |
 | `--debug` | 关 | 只打开本进程详细日志（stdout），**不**开放调试端点；与 `SYGJ_DEBUG` 不是一回事 |
 
 > 参数缺失一律 fail-fast：`--token`、`--workdir`、`--port` 等 flag 后面没有取值时直接退出码 2，
@@ -282,12 +292,12 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `screenshot.mjs` | 薄转发 → `tools/cdp.mjs shot`（旧命令契约不变） |
 | `lib/cdp-mini.mjs` | 零依赖迷你 CDP 客户端（连接/选页/send/evaluate），调试工具与 live-liveness 共享 |
 | `lib/constants.mjs` | 失败终态常量（server.mjs 与 ask.mjs 共享，新增终态只改这一处） |
-| `calibrate.mjs` | 抓包工具：抓 `agent:notification` 事件流到 `capture.json` |
-| `probe_ask.mjs` | 诊断：抓交互通知的真实 method 名（对上游提问做一次全量 tap；结论已固化进桥版本 4） |
-| `find-config-update.mjs` | 一次性侦察：在 renderer 产物里搜 config.update 调用点（结论已进「限制」；依赖外部解包目录） |
+| `tools/recon/calibrate.mjs` | 【一次性侦察，已归档】抓 `agent:notification` 事件流到 `tools/recon/capture.json` |
+| `tools/recon/probe_ask.mjs` | 【一次性侦察，已归档】抓交互通知真实 method 名（对上游提问做一次全量 tap；结论已固化进桥版本 4） |
+| `tools/recon/find-config-update.mjs` | 【一次性侦察，已归档】在 renderer 产物里搜 `config.update` 调用点（结论已进「限制」；`--assets` / `SYGJ_RECON_ASSETS` 指定解包目录，输出 `tools/recon/out/`） |
 | `ask.mjs` | 命令行调用工具（stdout 只有回答正文，诊断走 stderr），给 ZCode/DSH/任何 shell 用 |
 | `INTEGRATIONS.md` | 在 ZCode / DSH 里接入的配置说明 |
-| `test/e2e.mjs` | 离线端到端测试：假 CDP 冒充生意管家，覆盖流式/多轮/409/取消/交互/幂等/跨轮隔离/鉴权/Host/Origin/断连（81 项，`node test/e2e.mjs` 或 `npm test`） |
+| `test/e2e.mjs` | 离线端到端测试：假 CDP 冒充生意管家，覆盖流式/多轮/409/取消/交互必填校验/幂等/跨轮隔离/鉴权/Host/Origin 白名单/健康检查/断连（111 项，`node test/e2e.mjs` 或 `npm test`） |
 | `test/_helpers.mjs` | 测试共享工具：check 计数器/freePort/waitPort/sseCollect/sleep |
 | `test/live.mjs` | 活体测试：打真实 AgentHub（消耗真实额度）。冒烟默认；`--interaction` 带交互用例；`--extra` 只跑边界专项（跨轮隔离/应答幂等/交互宽限/断开取消，原 test/live-extra.mjs 已并入） |
 | `test/live-liveness.mjs` | 活体活性测量：装全量 tap 跑长工具，分析工具期事件间隔（`--sleep 60 --short-timeout 5000`） |
@@ -299,8 +309,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 
 | 现象 | 处理 |
 |---|---|
-| `/health` 503，`未找到生意管家页面` | 生意管家没带 CDP 启动。退出它，运行 `start-agent-hub.cmd` |
-| `/health` 503，`window.electronAPI.agent 不可用` | CDP 连到了登录页：先在生意管家界面完成登录/进入会话页 |
+| `/sygj/status` 503（`ok:false`），`未找到生意管家页面` | 生意管家没带 CDP 启动。退出它，运行 `start-agent-hub.cmd` |
+| `/sygj/status` 503（`ok:false`），`window.electronAPI.agent 不可用` | CDP 连到了登录页：先在生意管家界面完成登录/进入会话页 |
 | `bad option: --remote-debugging-port=9222` | 从 DSH shell 启动时没清 `ELECTRON_RUN_AS_NODE=1`；改用 `start-agent-hub.cmd` |
 | `/health` 200 但请求超时 | 看 `server.log` 是否有「交互请求」；复杂任务或权限确认会阻塞。超时后会自动 `session.cancel` |
 | 408 `正在等待交互应答` | 交互出现时非流式会立即 408（不是故障）。按 `sygj.interactions[].respond_hint` 应答，再查 `/sygj/turn` |

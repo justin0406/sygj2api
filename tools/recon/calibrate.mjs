@@ -3,16 +3,16 @@
 // 纯 Node 22（内置 fetch / WebSocket），零依赖。
 //
 // 用法：
-//   node calibrate.mjs --auto            # 自己往输入框打字并回车，触发一次真实发送
-//   node calibrate.mjs --wait 180000     # 不自动触发，等用户在生意管家界面里手动发一条
-//   node calibrate.mjs --dump-only       # 只导出当前探针里已抓到的内容
+//   node tools/recon/calibrate.mjs --auto            # 自己往输入框打字并回车，触发一次真实发送
+//   node tools/recon/calibrate.mjs --wait 180000     # 不自动触发，等用户在生意管家界面里手动发一条
+//   node tools/recon/calibrate.mjs --dump-only       # 只导出当前探针里已抓到的内容
 //
-// 输出：<脚本目录>\capture.json（默认写到本项目根，避免写死已失效的旧路径）
+// 输出：tools/recon/capture.json（一次性侦察工具，已归档；日常无需运行）
 
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { listTargets as cdpListTargets, CdpMini } from "./lib/cdp-mini.mjs";
+import { listTargets as cdpListTargets, CdpMini } from "../../lib/cdp-mini.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 

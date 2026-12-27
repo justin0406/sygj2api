@@ -1814,6 +1814,43 @@ function applyCors(req, res) {
   res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
 }
 
+/** 按交互类型校验 /sygj/respond 必填字段：缺失时返回 400，避免静默拒绝权限/空应答。 */
+function respondPayloadError(kind, body) {
+  switch (kind) {
+    case "permission":
+      if (typeof body.granted !== "boolean") return "permission 交互必须传布尔 granted（true/false）";
+      return null;
+    case "planApproval":
+    case "batchJobApproval":
+      if (typeof body.approved !== "boolean") return `${kind} 交互必须传布尔 approved（true/false）`;
+      return null;
+    case "userQuestion": {
+      const textOk = typeof body.text === "string" && body.text.trim().length > 0;
+      const answersOk =
+        !!body.answers &&
+        typeof body.answers === "object" &&
+        !Array.isArray(body.answers) &&
+        Object.keys(body.answers).length > 0;
+      if (!textOk && !answersOk) return "userQuestion 交互必须传非空 text 或非空对象 answers";
+      return null;
+    }
+    case "productSelect":
+    case "imageSelect":
+    case "videoSelect":
+      if (!Array.isArray(body.selected) && typeof body.skip !== "boolean") {
+        return `${kind} 交互必须传数组 selected 或布尔 skip`;
+      }
+      return null;
+    case "fileSelect":
+      if (!Array.isArray(body.files) && typeof body.skip !== "boolean") {
+        return "fileSelect 交互必须传数组 files 或布尔 skip";
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   applyCors(req, res);
@@ -1829,7 +1866,10 @@ const server = http.createServer(async (req, res) => {
   // Fetch Metadata：跨站发起的请求（含 <img>/no-cors GET）一律拒绝。
   // 浏览器对跨站子资源通常不发 Origin，但会发 Sec-Fetch-Site，这是比 Origin 更可靠的边界。
   const site = String(req.headers["sec-fetch-site"] || "");
-  if (site === "cross-site") {
+  // 显式白名单 Origin 是文档承诺的网页调用入口：cross-site 仅在 Origin 缺失或不在白名单时拒绝；
+  // 无 Origin 的跨站子资源请求（<img>/no-cors）仍被挡。
+  const originWhitelisted = !!origin && originAllowed(origin);
+  if (site === "cross-site" && !originWhitelisted) {
     json(res, 403, errBody("拒绝跨站请求（Sec-Fetch-Site: cross-site）", "forbidden"));
     return;
   }
@@ -1859,33 +1899,37 @@ const server = http.createServer(async (req, res) => {
   }
   const path = url.pathname;
 
+  // 健康检查：只读缓存状态、不触发 CDP 连接/重连；未鉴权不暴露 pid、会话等内部信息。
   if (path === "/health" || path === "/sygj/health") {
-    let app = page.status();
-    let error = null;
-    try {
-      await page.ensureBridge();
-      app = page.status();
-    } catch (e) {
-      error = e.message;
-    }
-    return json(res, error ? 503 : 200, {
-      ok: !error,
+    const app = page.status();
+    const ok = !!(app.connected && page.bridgeVerified);
+    return json(res, ok ? 200 : 503, {
+      ok,
       service: APP_NAME,
-      pid: process.pid,
-      cdp: { host: CDP_HOST, port: CDP_PORT, connected: app.connected, page: app.page },
-      error,
-      active_turns: [...turns.keys()],
-      draining_sessions: [...draining.keys()],
-      auto_approve: AUTO_APPROVE,
-      timeout_ms: TIMEOUT_MS,
-      interaction_timeout_ms: INTERACTION_TIMEOUT_MS,
-      debug_endpoints: DEBUG_ENDPOINTS,
+      cdp: { connected: !!app.connected },
     });
   }
 
   if (!checkAuth(req)) return json(res, 401, errBody("Unauthorized", "invalid_api_key"));
 
   try {
+    // 完整诊断（pid/活跃轮次/配置）：需要鉴权（设置 token 后必须带），只读缓存状态不阻塞。
+    if (req.method === "GET" && path === "/sygj/status") {
+      const app = page.status();
+      const ok = !!(app.connected && page.bridgeVerified);
+      return json(res, ok ? 200 : 503, {
+        ok,
+        service: APP_NAME,
+        pid: process.pid,
+        cdp: { host: CDP_HOST, port: CDP_PORT, connected: app.connected, page: app.page },
+        active_turns: [...turns.keys()],
+        draining_sessions: [...draining.keys()],
+        auto_approve: AUTO_APPROVE,
+        timeout_ms: TIMEOUT_MS,
+        interaction_timeout_ms: INTERACTION_TIMEOUT_MS,
+        debug_endpoints: DEBUG_ENDPOINTS,
+      });
+    }
     if (req.method === "GET" && (path === "/v1/models" || path === "/models")) {
       // 真实目录（云端拉取）；拉不到时退回内置兜底表。
       // 先确保 CDP 就绪，否则启动瞬间的请求会拿到 fallback 且污染缓存。
@@ -1935,7 +1979,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     // 调试：完整模型目录（含内部辅助/审批模型分组）。
-    if (req.method === "GET" && path === "/sygj/models") {
+    if (DEBUG_ENDPOINTS && req.method === "GET" && path === "/sygj/models") {
       await page.ensureBridge().catch(() => {});
       const catalog = await page.getModelCatalog().catch(() => null);
       return json(res, catalog ? 200 : 503, { ok: !!catalog, catalog });
@@ -2033,6 +2077,8 @@ const server = http.createServer(async (req, res) => {
       if (target.state === "responding") {
         return json(res, 409, errBody(`交互 ${target.requestId} 正在应答中，请勿重复提交`, "conflict"));
       }
+      const invalidPayload = respondPayloadError(target.kind, body);
+      if (invalidPayload) return json(res, 400, errBody(invalidPayload, "invalid_request_error"));
       const payload = {};
       if (body.text !== undefined) payload.text = String(body.text);
       if (body.answers && typeof body.answers === "object" && !Array.isArray(body.answers)) payload.answers = body.answers;

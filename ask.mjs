@@ -200,7 +200,6 @@ else if (mode === "result") {
   };
   let res;
   try {
-    bumpIdle();
     res = await fetch(`${BASE}/v1/chat/completions`, {
       method: "POST",
       headers: { ...headers(), ...(sessionId ? { "x-sygj-session": sessionId } : {}) },
@@ -216,6 +215,7 @@ else if (mode === "result") {
   if (sid) console.error(dim(`[sygj] session=${sid}`));
 
   if (!res.ok) {
+    clearTimeout(idleTimer);
     const txt = await res.text();
     let j = null;
     try {
@@ -227,6 +227,7 @@ else if (mode === "result") {
   }
 
   if (stream) {
+    bumpIdle();
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
