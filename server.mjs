@@ -943,6 +943,26 @@ function checkTurnDeadlines(turn) {
   }
 }
 
+/**
+ * 以 408 释放正在 await 的非流式 HTTP 客户端（轮次保持活跃，可继续人工/自动应答），
+ * 并把计时切到交互等待窗口。幂等：已释放过则只续交互计时。
+ */
+function releaseHttpWaiter(turn, entry) {
+  if (turn.done) return;
+  if (turn.httpWaitRejected) {
+    armInteractionTimer(turn);
+    return;
+  }
+  turn.httpWaitRejected = true;
+  turn.httpWaitReleased = true; // 后续 close 事件不代表客户端放弃
+  turn.status = "waiting_interaction";
+  const pending = pendingInteractions(turn);
+  const err = interactionPendingError(turn, pending.length ? pending : entry ? [entry] : []);
+  emit(turn, { type: "waiting", error: err, interaction: entry });
+  turn.reject(err);
+  armInteractionTimer(turn);
+}
+
 function interactionPendingError(turn, pending) {
   const q = pending[0];
   const what = q.kind === "userQuestion" ? `提问：「${(q.question || "").slice(0, 120)}」` : `${q.kind}（request_id=${q.requestId}）`;
@@ -1244,17 +1264,7 @@ function applyNotification(method, p) {
 
     if (!willAutoHandle) {
       // 交互出现：从“静默计时”切到“交互等待计时”，并把 HTTP 等待以 408 放掉（流式连接保持）。
-      if (!turn.httpWaitRejected) {
-        turn.httpWaitRejected = true;
-        turn.httpWaitReleased = true; // 后续 close 事件不代表客户端放弃
-        turn.status = "waiting_interaction";
-        const err = interactionPendingError(turn, [entry]);
-        emit(turn, { type: "waiting", error: err, interaction: entry });
-        turn.reject(err);
-        armInteractionTimer(turn);
-      } else {
-        armInteractionTimer(turn);
-      }
+      releaseHttpWaiter(turn, entry);
     } else {
       if (!turn.httpWaitRejected) turn.status = "waiting_interaction";
       armInteractionTimer(turn);
@@ -1277,6 +1287,14 @@ function autoRespond(turn, entry, kind, payload) {
   if (entry.state !== "pending" || entry.answered) return;
   entry.state = "responding";
   const ctx = { sessionId: turn.sessionId, sandboxId: entry.sandboxId, agentCode: entry.agentCode };
+  const fail = (reason) => {
+    entry.state = "pending";
+    if (turn.done) return;
+    log("自动应答失败，回退为待人工应答:", entry.requestId, kind, String(reason).slice(0, 160));
+    // 自动应答原本跳过 408 释放（避免代答成功后客户端误收 408）；失败后必须立即把正在 await 的
+    // 非流式请求以 408 放回人工，否则它要卡到交互超时（默认 900s）才拿 504（SY-5）。
+    if (!entry.answered && pendingInteractions(turn).length) releaseHttpWaiter(turn, entry);
+  };
   page
     .respondInteraction(kind, entry.requestId, payload, ctx)
     .then((r) => {
@@ -1287,14 +1305,10 @@ function autoRespond(turn, entry, kind, payload) {
         log("自动应答成功:", entry.requestId, kind);
         afterInteractionSettled(turn);
       } else {
-        entry.state = "pending";
-        log("自动应答失败，回退为待人工应答:", entry.requestId, kind, String(r).slice(0, 160));
+        fail(r);
       }
     })
-    .catch((e) => {
-      entry.state = "pending";
-      log("自动应答异常，回退为待人工应答:", entry.requestId, kind, e.message);
-    });
+    .catch((e) => fail(e?.message || e));
 }
 
 /** 交互全部应答后：回到 running，并恢复静默计时。 */

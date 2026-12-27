@@ -94,6 +94,7 @@ const mock = {
   toolSilentMs: 0, // >0 时模拟「工具执行期间上游完全静默」这么久
   silentWithToolCall: true, // false 时静默期不发 toolCall（对照组：纯静默，应被常规超时杀掉）
   slowChunks: null, // { parts: string[], intervalMs: number, end: boolean } 按间隔慢速推送 messageChunk；end=false 时不发 sessionEnd
+  userQuestionFailures: 0, // >0 时下一次 respondUserQuestion 返回 {success:false}（模拟自动应答被上游拒绝）
 };
 
 const WS_PATH = "/devtools/page/mock-1";
@@ -333,6 +334,10 @@ cdpServer.on("upgrade", (req, socket) => {
     // 交互应答（page.respondInteraction 生成的 evaluate）
     if (expr.includes("agent.respondUserQuestion(")) {
       mock.responds.push({ kind: "userQuestion", expr });
+      if (mock.userQuestionFailures > 0) {
+        mock.userQuestionFailures--;
+        return explicit({ success: false });
+      }
       if (mock.askSession) {
         const sid = mock.askSession;
         notify("update.sessionEnd", { sessionId: sid, loopEndReason: "final_answer", iterationCount: 1, skills: [] });
@@ -1476,6 +1481,62 @@ try {
     mock.toolSilentMs = 0;
   } else {
     check("keepalive 实例启动", false, "spawnInstance 失败");
+  }
+
+  // 30. SY-5：autoRespond 失败后立即释放非流式 HTTP 等待者（408 + 交互详情），不卡到交互超时拿 504
+  const instAutoFail = await spawnInstance(await freePort(), { SYGJ_AUTO_ANSWER: "自动回答" });
+  if (instAutoFail) {
+    extraServers.push(instAutoFail.proc);
+    mock.reply = "人工接管完成";
+    mock.ask = { requestId: "req-autofail-1", question: "自动失败测试？", options: [] };
+    mock.askSession = null;
+    mock.responds.length = 0;
+    mock.userQuestionFailures = 1;
+    const t30 = Date.now();
+    const r30 = await fetch(instAutoFail.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "触发自动应答失败" }] }),
+    });
+    const j30 = await r30.json().catch(() => ({}));
+    const ms30 = Date.now() - t30;
+    const sid30 = r30.headers.get("x-sygj-session");
+    check(
+      "autoRespond 失败后非流式立即返回 408（非 900s 后 504）且带交互详情",
+      r30.status === 408 &&
+        /等待交互应答/.test(j30.error?.message || "") &&
+        j30.sygj?.status === "waiting_interaction" &&
+        (j30.sygj?.interactions || []).some((i) => i.request_id === "req-autofail-1" && !i.answered) &&
+        ms30 < 3000,
+      `${r30.status} ${ms30}ms ${JSON.stringify(j30).slice(0, 260)}`
+    );
+    check(
+      "autoRespond 失败已尝试过上游一次并回滚为待人工应答",
+      mock.responds.filter((x) => x.kind === "userQuestion").length === 1,
+      JSON.stringify(mock.responds.map((x) => x.kind))
+    );
+    const t30mid = await (await fetch(instAutoFail.base + "/sygj/turn?session_id=" + sid30)).json().catch(() => ({}));
+    check("autoRespond 失败后轮次仍活跃等待人工应答", t30mid.status === "waiting_interaction", JSON.stringify(t30mid).slice(0, 200));
+    const r30resp = await fetch(instAutoFail.base + "/sygj/respond", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: sid30, request_id: "req-autofail-1", text: "人工回答" }),
+    });
+    const j30resp = await r30resp.json().catch(() => ({}));
+    check("人工接管应答成功（200）", r30resp.status === 200 && j30resp.ok === true, `${r30resp.status} ${JSON.stringify(j30resp).slice(0, 180)}`);
+    await sleep(400);
+    const t30end = await (await fetch(instAutoFail.base + "/sygj/turn?session_id=" + sid30)).json().catch(() => ({}));
+    check(
+      "人工接管后轮次完成并拿到结果",
+      t30end.status === "done" && t30end.text === "人工接管完成",
+      JSON.stringify({ status: t30end.status, text: t30end.text }).slice(0, 200)
+    );
+    mock.ask = null;
+    mock.askSession = null;
+    mock.userQuestionFailures = 0;
+    mock.responds.length = 0;
+  } else {
+    check("自动应答失败实例启动", false, "spawnInstance 失败");
   }
 } catch (e) {
   state.fail++;
