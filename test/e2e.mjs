@@ -461,6 +461,91 @@ async function spawnInstance(port, extraEnv = {}) {
 }
 
 try {
+  // 0a. CdpMini（SY-10）：连接超时关 socket、关闭连接立即拒绝 pending、send 定时器清理/unref
+  {
+    const { CdpMini } = await import("../lib/cdp-mini.mjs");
+    class FakeWS {
+      constructor(url) { this.url = url; this.listeners = {}; this.sent = []; this.closed = false; FakeWS.last = this; }
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+      emit(type, ev = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(ev); }
+      send(data) { this.sent.push(data); }
+      close() { if (this.closed) return; this.closed = true; this.emit("close"); }
+    }
+    const origWS = globalThis.WebSocket;
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    const timerRecs = [];
+    globalThis.WebSocket = FakeWS;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const t = origST(fn, ms, ...args);
+      timerRecs.push({ t, ms, cleared: false });
+      return t;
+    };
+    globalThis.clearTimeout = (t) => {
+      const rec = timerRecs.find((r) => r.t === t);
+      if (rec) rec.cleared = true;
+      return origCT(t);
+    };
+    try {
+      // 连接超时：reject 且主动 close socket
+      const c1 = new CdpMini("ws://fake/timeout", { connectTimeoutMs: 15 });
+      let err1 = null;
+      try { await c1.connect(); } catch (e) { err1 = e; }
+      check("CdpMini 连接超时 reject 并关闭 socket", /ws timeout/.test(err1?.message || "") && FakeWS.last.closed === true, `${err1?.message} closed=${FakeWS.last.closed}`);
+
+      // 正常连接：connect 超时定时器在 open 后清理且已 unref
+      const c2 = new CdpMini("ws://fake/open", { sendTimeoutMs: 5000, connectTimeoutMs: 2500 });
+      const pOpen = c2.connect();
+      const ws2 = FakeWS.last;
+      ws2.emit("open");
+      await pOpen;
+      const connTimer = timerRecs.find((r) => r.ms === 2500);
+      check("CdpMini open 后清理连接超时定时器（unref）", !!connTimer && connTimer.cleared === true && typeof connTimer.t.hasRef === "function" && connTimer.t.hasRef() === false, JSON.stringify(connTimer && { cleared: connTimer.cleared, ref: connTimer.t.hasRef?.() }));
+
+      // send：响应到达立即 clearTimeout + 定时器 unref
+      const s1 = c2.send("Runtime.evaluate", { expression: "1+1" });
+      const sendTimer = timerRecs.find((r) => r.ms === 5000);
+      check("CdpMini send 定时器 unref（未决时不阻止进程退出）", !!sendTimer && sendTimer.cleared === false && sendTimer.t.hasRef() === false, JSON.stringify(sendTimer && { cleared: sendTimer.cleared, ref: sendTimer.t.hasRef?.() }));
+      const req = JSON.parse(ws2.sent.at(-1));
+      ws2.emit("message", { data: JSON.stringify({ id: req.id, result: { value: 2 } }) });
+      const ev1 = await s1;
+      check("CdpMini send 响应后清理定时器并返回结果", ev1?.value === 2 && sendTimer.cleared === true, `value=${JSON.stringify(ev1)} cleared=${sendTimer.cleared}`);
+
+      // 主动 close：pending 立即 reject，不等 sendTimeoutMs
+      let closedCb = 0;
+      const c3 = new CdpMini("ws://fake/close", { sendTimeoutMs: 5000, onClose: () => closedCb++ });
+      const pOpen3 = c3.connect();
+      const ws3Inst = FakeWS.last;
+      ws3Inst.emit("open");
+      await pOpen3;
+      const s2 = c3.send("Page.captureScreenshot", {});
+      const pendingTimer = timerRecs.filter((r) => r.ms === 5000).at(-1);
+      const t0close = Date.now();
+      c3.close();
+      let err2 = null;
+      try { await s2; } catch (e) { err2 = e; }
+      check("CdpMini close 立即拒绝 pending 并清理其定时器", err2 && /ws closed/.test(err2.message) && Date.now() - t0close < 200 && pendingTimer.cleared === true && ws3Inst.closed === true && closedCb === 1, `${err2?.message} ${Date.now() - t0close}ms cleared=${pendingTimer.cleared} cb=${closedCb}`);
+
+      // 对端断开（非主动 close）：pending 立即 reject 并回调 onClose
+      let peerClosed = 0;
+      const c4 = new CdpMini("ws://fake/peer", { sendTimeoutMs: 5000, onClose: () => peerClosed++ });
+      const pOpen4 = c4.connect();
+      const ws4 = FakeWS.last;
+      ws4.emit("open");
+      await pOpen4;
+      const s3 = c4.send("Runtime.evaluate", {});
+      const t0peer = Date.now();
+      ws4.emit("close");
+      let err3 = null;
+      try { await s3; } catch (e) { err3 = e; }
+      check("CdpMini 对端 close 立即拒绝 pending（不挂到 sendTimeout）", err3 && /ws closed/.test(err3.message) && Date.now() - t0peer < 200 && peerClosed === 1, `${err3?.message} ${Date.now() - t0peer}ms cb=${peerClosed}`);
+    } finally {
+      globalThis.WebSocket = origWS;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+    }
+  }
+
   // 0. 模型目录
   const r0 = await fetch(base + "/v1/models");
   const j0 = await r0.json();
