@@ -9,7 +9,7 @@
 > 交互不会回到你的 harness 手里。`server.mjs` 本身两者默认关，只有这两个脚本会打开。
 > **关闭方法**：改用手动启动 `node server.mjs --port 8787`（不带 `--auto-approve`、不设 `SYGJ_AUTO_ANSWER`）；
 > 或编辑 `start-sygj2api.cmd`，删除 `[AUTO-1/2]` 标记行并从 `[AUTO-2/2]` 标记的 `ArgumentList` 移除 `'--auto-approve'`。
-> 实际状态看 `GET /health` 的 `auto_approve` 字段。详见 README「启动 / 停止」。
+> 实际状态看 `GET /sygj/status` 的 `auto_approve` 字段（设了 `SYGJ_API_TOKEN` 需带鉴权头）。详见 README「启动 / 停止」。
 
 ---
 

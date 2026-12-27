@@ -282,22 +282,31 @@ cdpServer.on("upgrade", (req, socket) => {
         }, stale.delayMs ?? 30);
       }
       if (mock.ask) {
-        if (mock.ask.kind === "permission") {
+        const a = mock.ask;
+        if (a.kind === "permission") {
           // 复刻真实流程：原始 permissionReview(UUID) + 派生 request.permission(perm-N) 成对到达
           push("update.permissionReview", {
-            requestId: mock.ask.requestId,
+            requestId: a.requestId,
             tool: "read",
             toolParams: { path: "D:\\outside\\file.txt" },
           });
           push("request.permission", {
-            requestId: mock.ask.derivedRequestId,
+            requestId: a.derivedRequestId,
             toolName: "read",
             toolParams: { file_path: "D:\\outside\\file.txt" },
           });
+        } else if (a.kind === "planApproval") {
+          push("update.planApprovalRequest", { requestId: a.requestId, tool: "bash" });
+        } else if (a.kind === "batchJobApproval") {
+          push("update.batchJobApprovalRequest", { requestId: a.requestId, tool: "bash" });
+        } else if (a.kind === "productSelect") {
+          push("update.productSelectRequest", { requestId: a.requestId });
+        } else if (a.kind === "fileSelect") {
+          push("update.fileSelectRequest", { requestId: a.requestId });
         } else {
           push("update.userQuestion", {
-            requestId: mock.ask.requestId,
-            questions: [{ question: mock.ask.question, options: mock.ask.options }],
+            requestId: a.requestId,
+            questions: [{ question: a.question, options: a.options }],
           });
         }
         mock.askSession = sid; // 应答后再收尾
@@ -322,6 +331,24 @@ cdpServer.on("upgrade", (req, socket) => {
         // 复刻真实行为：原始 UUID 已失效，agent-core 返回 {success:false}（resolved 而非 reject）
         return explicit({ success: false });
       }
+      if (mock.askSession) {
+        const sid = mock.askSession;
+        notify("update.sessionEnd", { sessionId: sid, loopEndReason: "final_answer", iterationCount: 1, skills: [] });
+        mock.askSession = null;
+      }
+      return explicit("ok");
+    }
+    const genericRespond = /agent\.(respondPlanApproval|respondBatchJobApproval|respondProductSelect|respondImageSelect|respondVideoSelect|respondFileSelect)\(/.exec(expr)?.[1];
+    if (genericRespond) {
+      const kindMap = {
+        respondPlanApproval: "planApproval",
+        respondBatchJobApproval: "batchJobApproval",
+        respondProductSelect: "productSelect",
+        respondImageSelect: "imageSelect",
+        respondVideoSelect: "videoSelect",
+        respondFileSelect: "fileSelect",
+      };
+      mock.responds.push({ kind: kindMap[genericRespond], expr });
       if (mock.askSession) {
         const sid = mock.askSession;
         notify("update.sessionEnd", { sessionId: sid, loopEndReason: "final_answer", iterationCount: 1, skills: [] });
@@ -384,6 +411,25 @@ const chat = (body, headers = {}) =>
     body: JSON.stringify(body),
   });
 
+const postRespond = (body) =>
+  fetch(base + "/sygj/respond", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+async function waitHealth200(url, tries = 60) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      last = await fetch(url);
+      if (last.status === 200) return last;
+    } catch {}
+    await sleep(100);
+  }
+  return last;
+}
+
 // 启一个额外实例测启动期配置（token / auto-answer / Origin 白名单）。
 // 端口由调用方预先取好（freePort），共享同一个 mock CDP。
 async function spawnInstance(port, extraEnv = {}) {
@@ -442,11 +488,11 @@ try {
     JSON.stringify(flagship)
   );
   const r0b = await fetch(base + "/sygj/models");
-  const j0b = await r0b.json();
+  const j0b = await r0b.json().catch(() => ({}));
   check(
-    "/sygj/models 返回完整分组（含 internal）",
-    r0b.status === 200 && j0b.catalog?.groups.some((g) => g.internal && g.models.some((m) => m.id === "internal-general")),
-    JSON.stringify(j0b.catalog?.groups?.map((g) => g.group))
+    "/sygj/models 默认关闭（404，不再泄露内部模型分组）",
+    r0b.status === 404,
+    `${r0b.status} ${JSON.stringify(j0b).slice(0, 160)}`
   );
 
   // 1. 非流式聚合 + 订阅前缓冲不丢 + thinking 元数据
@@ -461,6 +507,30 @@ try {
   check("sy gj 元信息含 run_id", j1.sygj?.run_id === "turn_mock", JSON.stringify(j1.sygj));
   check("非流式带 thinking 与计时", j1.sygj?.thinking === "让我想想再想想" && typeof j1.sygj?.timings?.first_thought_ms === "number", JSON.stringify(j1.sygj?.timings));
   mock.think = "";
+
+  // 1b. ask.mjs 非流式：输出后立即退出（不再被 idleTimer 拖到 SYGJ_TIMEOUT）
+  mock.reply = "ask-ok";
+  const askRes = await new Promise((resolve) => {
+    const t0 = Date.now();
+    const p = spawn(process.execPath, [path.join(ROOT, "ask.mjs"), "hi"], {
+      cwd: ROOT,
+      env: { ...process.env, SYGJ_BASE: base, SYGJ_TIMEOUT: "4000", SYGJ_API_TOKEN: "" },
+    });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    const killer = setTimeout(() => p.kill(), 8000);
+    p.on("close", (code) => {
+      clearTimeout(killer);
+      resolve({ code, out, err, ms: Date.now() - t0 });
+    });
+  });
+  check(
+    "ask.mjs 非流式输出后立即退出（无 idleTimer 泄漏）",
+    askRes.code === 0 && askRes.out.trim() === "ask-ok" && askRes.ms < 2000,
+    `code=${askRes.code} ms=${askRes.ms} out=${JSON.stringify(askRes.out.slice(0, 80))} err=${askRes.err.slice(0, 120)}`
+  );
 
   // 2. SSE 流式（含 reasoning_content + 状态注释行）
   mock.reply = "你|好|，世界";
@@ -671,6 +741,39 @@ try {
   check("拒绝未白名单 Origin 预检", r9b.status === 403, String(r9b.status));
   const r9c = await fetch(base + "/v1/models");
   check("无 Origin 的本机请求放行", r9c.status === 200, String(r9c.status) + " " + (await r9c.text()).slice(0, 200));
+  const instOrigin = await spawnInstance(await freePort(), { SYGJ_ALLOW_ORIGIN: "http://localhost:5173" });
+  if (instOrigin) {
+    extraServers.push(instOrigin.proc);
+    const r9d = await fetch(instOrigin.base + "/v1/models", {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:5173", "sec-fetch-site": "cross-site", "access-control-request-method": "GET" },
+    });
+    await r9d.text().catch(() => {});
+    check(
+      "白名单 Origin + cross-site 预检放行（204 + ACAO）",
+      r9d.status === 204 && r9d.headers.get("access-control-allow-origin") === "http://localhost:5173",
+      `${r9d.status} acao=${r9d.headers.get("access-control-allow-origin")}`
+    );
+    const r9e = await fetch(instOrigin.base + "/v1/models", {
+      headers: { origin: "http://localhost:5173", "sec-fetch-site": "cross-site" },
+    });
+    await r9e.text().catch(() => {});
+    check(
+      "白名单 Origin + cross-site 实际请求放行",
+      r9e.status === 200 && r9e.headers.get("access-control-allow-origin") === "http://localhost:5173",
+      `${r9e.status}`
+    );
+    const r9f = await fetch(instOrigin.base + "/v1/models", { headers: { "sec-fetch-site": "cross-site" } });
+    await r9f.text().catch(() => {});
+    check("无 Origin 的 cross-site 仍拒绝（403）", r9f.status === 403, String(r9f.status));
+    const r9g = await fetch(instOrigin.base + "/v1/models", {
+      headers: { origin: "http://evil.example", "sec-fetch-site": "cross-site" },
+    });
+    await r9g.text().catch(() => {});
+    check("非白名单 Origin + cross-site 仍拒绝（403）", r9g.status === 403, String(r9g.status));
+  } else {
+    check("Origin 白名单实例启动", false, "spawnInstance 失败");
+  }
 
   // 10. token 鉴权：额外实例带 --token，无/错 token 401，对 token 200
   const instToken = await spawnInstance(await freePort(), { SYGJ_API_TOKEN: "local-secret" });
@@ -682,8 +785,67 @@ try {
     check("token 实例：错 token 返回 401", r10b.status === 401, String(r10b.status));
     const r10c = await fetch(instToken.base + "/v1/models", { headers: { "x-api-key": "local-secret" } });
     check("token 实例：x-api-key 正确返回 200", r10c.status === 200, String(r10c.status));
-    const r10d = await fetch(instToken.base + "/health"); // health 不需要 token
-    check("token 实例：/health 免鉴权", r10d.status === 200, String(r10d.status));
+    const r10d = await waitHealth200(instToken.base + "/health"); // health 不需要 token；非阻塞缓存状态，轮询到就绪
+    const j10d = r10d ? await r10d.json().catch(() => ({})) : {};
+    check(
+      "token 实例：/health 免鉴权且精简（无 pid/会话细节）",
+      r10d?.status === 200 &&
+        j10d.ok === true &&
+        typeof j10d.service === "string" &&
+        j10d.cdp?.connected === true &&
+        Object.keys(j10d).sort().join(",") === "cdp,ok,service",
+      `${r10d?.status} ${JSON.stringify(j10d).slice(0, 200)}`
+    );
+    const r10e = await fetch(instToken.base + "/sygj/status");
+    await r10e.text().catch(() => {});
+    check("token 实例：/sygj/status 未鉴权 401", r10e.status === 401, String(r10e.status));
+    const r10f = await fetch(instToken.base + "/sygj/status", { headers: { authorization: "Bearer local-secret" } });
+    const j10f = await r10f.json().catch(() => ({}));
+    check(
+      "token 实例：/sygj/status 鉴权后返回完整诊断",
+      r10f.status === 200 &&
+        j10f.ok === true &&
+        typeof j10f.pid === "number" &&
+        j10f.auto_approve === false &&
+        Array.isArray(j10f.active_turns) &&
+        j10f.cdp?.connected === true &&
+        typeof j10f.timeout_ms === "number",
+      `${r10f.status} ${JSON.stringify(j10f).slice(0, 220)}`
+    );
+  }
+
+  // 10b. /health 非阻塞：CDP 挂起不响应时也应立即返回 503，不泄露内部字段
+  const blackhole = http.createServer(() => {});
+  await new Promise((r) => blackhole.listen(0, "127.0.0.1", r));
+  try {
+    const instSlow = await spawnInstance(await freePort(), {
+      SYGJ_CDP_PORT: String(blackhole.address().port),
+      SYGJ_API_TOKEN: "slow-secret",
+    });
+    if (instSlow) {
+      extraServers.push(instSlow.proc);
+      const tSlow = Date.now();
+      const rs = await fetch(instSlow.base + "/health");
+      const js = await rs.json().catch(() => ({}));
+      const slowMs = Date.now() - tSlow;
+      check(
+        "CDP 无响应时 /health 非阻塞（<800ms）返回 503 且精简",
+        rs.status === 503 &&
+          slowMs < 800 &&
+          js.ok === false &&
+          js.cdp?.connected === false &&
+          Object.keys(js).sort().join(",") === "cdp,ok,service",
+        `${rs.status} ${slowMs}ms ${JSON.stringify(js).slice(0, 160)}`
+      );
+      const rs401 = await fetch(instSlow.base + "/sygj/status");
+      await rs401.text().catch(() => {});
+      check("慢 CDP 实例：/sygj/status 未鉴权 401", rs401.status === 401, String(rs401.status));
+    } else {
+      check("慢 CDP 实例启动", false, "spawnInstance 失败");
+    }
+  } finally {
+    blackhole.closeAllConnections?.();
+    blackhole.close();
   }
 
   // 11. AUTO_ANSWER：额外实例开启自动应答，上游提问后网关代答，轮次自动收尾
@@ -832,6 +994,87 @@ try {
   mock.ask = null;
   mock.askSession = null;
 
+  // 17b. /sygj/respond 按 kind 必填校验：缺参 400 且不打到上游（防止静默拒绝/空应答）
+  const requiredCases = [
+    {
+      name: "userQuestion",
+      ask: { requestId: "req-req-uq", question: "必填测试？", options: ["A"] },
+      invalid: [
+        ["缺少 text/answers", { request_id: "req-req-uq" }, /text|answers/],
+        ["空白 text", { request_id: "req-req-uq", text: "   " }, /text|answers/],
+        ["空 answers", { request_id: "req-req-uq", answers: {} }, /text|answers/],
+      ],
+      valid: { request_id: "req-req-uq", text: "A" },
+      upstreamKind: "userQuestion",
+    },
+    {
+      name: "permission",
+      ask: { kind: "permission", requestId: "perm-req-val", derivedRequestId: "perm-val", question: null, options: null },
+      invalid: [["缺少 granted", {}, /granted/]],
+      valid: { request_id: "perm-val", granted: true },
+      upstreamKind: "permission",
+    },
+    {
+      name: "planApproval",
+      ask: { kind: "planApproval", requestId: "plan-req-val", question: null, options: null },
+      invalid: [["缺少 approved", { request_id: "plan-req-val" }, /approved/]],
+      valid: { request_id: "plan-req-val", approved: true },
+      upstreamKind: "planApproval",
+    },
+    {
+      name: "batchJobApproval",
+      ask: { kind: "batchJobApproval", requestId: "batch-req-val", question: null, options: null },
+      invalid: [["缺少 approved", { request_id: "batch-req-val" }, /approved/]],
+      valid: { request_id: "batch-req-val", approved: false },
+      upstreamKind: "batchJobApproval",
+    },
+    {
+      name: "productSelect",
+      ask: { kind: "productSelect", requestId: "sel-req-val", question: null, options: null },
+      invalid: [["缺少 selected/skip", { request_id: "sel-req-val" }, /selected|skip/]],
+      valid: { request_id: "sel-req-val", selected: ["sku-1"] },
+      upstreamKind: "productSelect",
+    },
+    {
+      name: "fileSelect",
+      ask: { kind: "fileSelect", requestId: "file-req-val", question: null, options: null },
+      invalid: [["缺少 files/skip", { request_id: "file-req-val" }, /files|skip/]],
+      valid: { request_id: "file-req-val", skip: true },
+      upstreamKind: "fileSelect",
+    },
+  ];
+  for (const tc of requiredCases) {
+    mock.reply = "必填-" + tc.name;
+    mock.ask = tc.ask;
+    mock.askSession = null;
+    mock.failFirstPermission = false;
+    mock.permCalls = 0;
+    mock.responds.length = 0;
+    const rr = await chat({ messages: [{ role: "user", content: "触发必填-" + tc.name }] });
+    const sidReq = rr.headers.get("x-sygj-session");
+    await rr.json().catch(() => {});
+    for (const [label, body, re] of tc.invalid) {
+      const ri = await postRespond({ session_id: sidReq, ...body });
+      const ji = await ri.json().catch(() => ({}));
+      check(
+        `${tc.name} ${label} 返回 400`,
+        ri.status === 400 && re.test(ji.error?.message || ""),
+        `${ri.status} ${JSON.stringify(ji).slice(0, 180)}`
+      );
+    }
+    check(
+      `${tc.name} 非法应答未打到上游`,
+      mock.responds.filter((x) => x.kind === tc.upstreamKind).length === 0,
+      JSON.stringify(mock.responds.map((x) => x.kind))
+    );
+    const rg = await postRespond({ session_id: sidReq, ...tc.valid });
+    const jg = await rg.json().catch(() => ({}));
+    check(`${tc.name} 合法应答成功（200）`, rg.status === 200 && jg.ok === true, `${rg.status} ${JSON.stringify(jg).slice(0, 180)}`);
+    mock.ask = null;
+    mock.askSession = null;
+  }
+  mock.responds.length = 0;
+
   // 18. 安全：Host 校验 + 跨站 Fetch Metadata + 调试端点默认关闭
   const hostStatus = await rawRequestStatus({ port: PORT, path: "/v1/models", headers: { host: "evil.example" } });
   check("非法 Host 被拒绝（403）", hostStatus === 403, String(hostStatus));
@@ -909,6 +1152,13 @@ try {
     const r22c = await fetch(instDebug.base + "/sygj/shot", { method: "POST", headers: hdr, body: JSON.stringify({ file: "../escape.png" }) });
     await r22c.text().catch(() => {});
     check("截图文件名不允许路径穿越", r22c.status === 400, String(r22c.status));
+    const r22m = await fetch(instDebug.base + "/sygj/models", { headers: hdr });
+    const j22m = await r22m.json().catch(() => ({}));
+    check(
+      "SYGJ_DEBUG=1 时 /sygj/models 返回完整分组（含 internal）",
+      r22m.status === 200 && j22m.catalog?.groups.some((g) => g.internal && g.models.some((m) => m.id === "internal-general")),
+      `${r22m.status} ${JSON.stringify(j22m.catalog?.groups?.map((g) => g.group))}`
+    );
   } else {
     check("调试端点实例启动", false, "spawnInstance 失败");
   }
