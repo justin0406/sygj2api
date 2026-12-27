@@ -95,6 +95,8 @@ const mock = {
   silentWithToolCall: true, // false 时静默期不发 toolCall（对照组：纯静默，应被常规超时杀掉）
   slowChunks: null, // { parts: string[], intervalMs: number, end: boolean } 按间隔慢速推送 messageChunk；end=false 时不发 sessionEnd
   userQuestionFailures: 0, // >0 时下一次 respondUserQuestion 返回 {success:false}（模拟自动应答被上游拒绝）
+  suppressEndSessions: new Set(), // 这些 session 的延迟 sessionEnd 被抑制（SY-13 取消用例：由测试手动注入终态）
+  cancelResult: null, // 非空时 session.cancel 的 evaluate 返回该值（如 "err:..." 模拟取消未确认）
 };
 
 const WS_PATH = "/devtools/page/mock-1";
@@ -226,7 +228,7 @@ cdpServer.on("upgrade", (req, socket) => {
     if (expr.includes('agent.send("session.cancel"')) {
       const m = /"session\.cancel",\s*(\{.*?\})\)\.then/s.exec(expr);
       mock.cancels.push(m ? JSON.parse(m[1]) : { unparsed: expr.slice(0, 120) });
-      return explicit("ok");
+      return explicit(mock.cancelResult || "ok");
     }
 
     // session.prompt
@@ -255,6 +257,7 @@ cdpServer.on("upgrade", (req, socket) => {
       push("update.sessionStart", { runId: "turn_mock", traceId: mock.traceId ?? "trace_mock" });
       push("update.processingStatus", { detail: "正在检索可用技能...", phase: "thinking" });
       const finish = () => {
+        if (mock.suppressEndSessions.has(sid)) return;
         push("update.tokenUsage", { model: "advanced", promptTokens: 10, completionTokens: 5, totalTokens: 15 });
         push("update.sessionEnd", { loopEndReason: "final_answer", iterationCount: 1, skills: [] });
       };
@@ -380,6 +383,12 @@ cdpServer.on("upgrade", (req, socket) => {
     return send({ id: msg.id, result: { result: { value: null } } });
   });
 });
+
+/** 测试直接向所有已连接网关广播一条桥通知（模拟取消后旧轮迟到事件/终态；不经过 mock fit）。 */
+function pushNotify(method, params) {
+  const payload = JSON.stringify({ m: method, p: JSON.stringify(params) });
+  for (const s of mock.sockets) s({ method: "Runtime.bindingCalled", params: { name: "__sygjBridge", payload } });
+}
 
 // ------------------------------- 测试工具 -------------------------------
 // check/freePort/waitPort/sseCollect/sleep 已收敛到 test/_helpers.mjs（与 live 系共享）。
@@ -1696,6 +1705,192 @@ try {
     );
   } else {
     check("history 预算实例启动", false, "spawnInstance 失败");
+  }
+
+  // 32. SY-13：取消语义保守化（离线假 CDP/页面桩；仍待真机 AgentHub 实测迟到事件时序）
+  const abortStreamingTurn = async (baseUrl, sid) => {
+    const ac = new AbortController();
+    const rs = await fetch(baseUrl + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-sygj-session": sid },
+      body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "取消隔离测试" }] }),
+      signal: ac.signal,
+    });
+    const reader = rs.body.getReader();
+    await reader.read();
+    ac.abort();
+    await sleep(250);
+  };
+  const retrySession = (baseUrl, sid, content = "重试") =>
+    fetch(baseUrl + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-sygj-session": sid },
+      body: JSON.stringify({ messages: [{ role: "user", content }] }),
+    });
+
+  // 32a. 默认配置（未设 SYGJ_CANCEL_DRAIN_MS）：取消 ack 后不立刻放开同 session
+  {
+    const instCancelDefault = await spawnInstance(await freePort(), { SYGJ_TIMEOUT_MS: "1500" });
+    if (instCancelDefault) {
+      extraServers.push(instCancelDefault.proc);
+      const sidDef = "cancel-default-drain-1";
+      mock.suppressEndSessions.add(sidDef);
+      mock.reply = "旧轮";
+      mock.endDelayMs = 5000;
+      mock.cancels.length = 0;
+      await abortStreamingTurn(instCancelDefault.base, sidDef);
+      mock.endDelayMs = 0;
+      const rDef = await retrySession(instCancelDefault.base, sidDef);
+      const jDef = await rDef.json().catch(() => ({}));
+      check(
+        "SY-13 默认取消 ack 后仍处于保守 draining（同 session 立即重试 409 取消中）",
+        rDef.status === 409 && /取消中/.test(jDef.error?.message || "") && mock.cancels.some((c) => c.sessionId === sidDef),
+        `${rDef.status} ${JSON.stringify(jDef).slice(0, 200)} cancels=${JSON.stringify(mock.cancels.map((c) => c.sessionId))}`
+      );
+      const stDef = await (await fetch(instCancelDefault.base + "/sygj/status")).json().catch(() => ({}));
+      check(
+        "SY-13 /sygj/status 的 draining_sessions 能观察到取消中的 session",
+        Array.isArray(stDef.draining_sessions) && stDef.draining_sessions.includes(sidDef),
+        JSON.stringify(stDef.draining_sessions)
+      );
+    } else {
+      check("SY-13 默认取消实例启动", false, "spawnInstance 失败");
+    }
+  }
+
+  // 32b. 保守窗口到期后放开；新轮启动后旧 traceId 迟到事件仍被隔离
+  {
+    const instCancel = await spawnInstance(await freePort(), {
+      SYGJ_CANCEL_DRAIN_MS: "900",
+      SYGJ_CANCEL_GRACE_MS: "4000",
+      SYGJ_TIMEOUT_MS: "1500",
+    });
+    if (instCancel) {
+      extraServers.push(instCancel.proc);
+      const sid = "cancel-window-trace-1";
+      mock.suppressEndSessions.add(sid);
+      mock.reply = "旧轮内容";
+      mock.endDelayMs = 5000;
+      mock.cancels.length = 0;
+      mock.prompts.length = 0;
+      await abortStreamingTurn(instCancel.base, sid);
+      const oldTrace = mock.prompts.at(-1)?.traceId;
+      check("SY-13 旧轮 prompt 带网关 traceId（用于跨轮隔离）", !!oldTrace, JSON.stringify(mock.prompts.at(-1))?.slice(0, 160));
+      const rMid = await retrySession(instCancel.base, sid);
+      const jMid = await rMid.json().catch(() => ({}));
+      check(
+        "SY-13 保守窗口内同 session 重试返回 409",
+        rMid.status === 409 && /取消中/.test(jMid.error?.message || ""),
+        `${rMid.status} ${JSON.stringify(jMid).slice(0, 160)}`
+      );
+
+      await sleep(950); // 超过 DRAIN 900ms（取消 ack 在 helper 的 250ms sleep 内已完成）
+      mock.suppressEndSessions.delete(sid);
+      mock.endDelayMs = 600;
+      mock.reply = "新轮干净";
+      mock.prompts.length = 0;
+      const rNew = await fetch(instCancel.base + "/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-sygj-session": sid },
+        body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "窗口后新轮" }] }),
+      });
+      const newTrace = mock.prompts.at(-1)?.traceId;
+      const newTurnId = rNew.headers.get("x-sygj-turn");
+      // 新轮活跃期间注入旧轮带 traceId 的迟到分片与结束事件
+      pushNotify("update.messageChunk", { sessionId: sid, traceId: oldTrace, content: "-STALE" });
+      pushNotify("update.sessionEnd", { sessionId: sid, traceId: oldTrace, loopEndReason: "stale_end" });
+      const sNew = await sseCollect(rNew);
+      mock.endDelayMs = 0;
+      check(
+        "SY-13 保守窗口到期后可复用同 session，且旧 traceId 迟到事件不污染新轮",
+        rNew.status === 200 && sNew.text === "新轮干净" && sNew.done === true && newTrace && newTrace !== oldTrace,
+        `status=${rNew.status} text=${JSON.stringify(sNew.text)} trace=${newTrace} vs ${oldTrace}`
+      );
+      const tNew = await (await fetch(instCancel.base + "/sygj/turn?turn_id=" + encodeURIComponent(newTurnId || ""))).json().catch(() => ({}));
+      check(
+        "SY-13 旧 traceId 迟到 sessionEnd 不篡改新轮归档结果（仍为 final_answer/done）",
+        tNew.status === "done" && tNew.loop_end_reason === "final_answer",
+        JSON.stringify({ status: tNew.status, reason: tNew.loop_end_reason }).slice(0, 160)
+      );
+    } else {
+      check("SY-13 保守窗口实例启动", false, "spawnInstance 失败");
+    }
+  }
+
+  // 32c. 旧轮终态（无 traceId 的 sessionEnd）先到：cancel ack 后提前放开，不等保守窗口
+  {
+    const instTerm = await spawnInstance(await freePort(), {
+      SYGJ_CANCEL_DRAIN_MS: "5000",
+      SYGJ_CANCEL_GRACE_MS: "8000",
+      SYGJ_TIMEOUT_MS: "1500",
+    });
+    if (instTerm) {
+      extraServers.push(instTerm.proc);
+      const sid = "cancel-terminal-release-1";
+      mock.suppressEndSessions.add(sid);
+      mock.reply = "旧轮";
+      mock.endDelayMs = 5000;
+      mock.cancels.length = 0;
+      await abortStreamingTurn(instTerm.base, sid);
+      mock.endDelayMs = 0;
+      const rBefore = await retrySession(instTerm.base, sid);
+      await rBefore.text().catch(() => {});
+      check("SY-13 终态到达前同 session 重试仍 409", rBefore.status === 409, String(rBefore.status));
+      pushNotify("update.sessionEnd", { sessionId: sid, loopEndReason: "cancelled" });
+      await sleep(150);
+      mock.suppressEndSessions.delete(sid);
+      mock.reply = "终态后";
+      const rAfter = await retrySession(instTerm.base, sid);
+      const jAfter = await rAfter.json().catch(() => ({}));
+      check(
+        "SY-13 旧轮无 traceId 的 sessionEnd 终态到达后提前放开（不等 5s 保守窗口）",
+        rAfter.status === 200 && jAfter.choices?.[0]?.message?.content === "终态后",
+        `${rAfter.status} ${JSON.stringify(jAfter).slice(0, 180)}`
+      );
+    } else {
+      check("SY-13 终态提前放开实例启动", false, "spawnInstance 失败");
+    }
+  }
+
+  // 32d. 取消未被上游确认（返回 err:...）：不按 DRAIN 窗口提前放开，保守等到 GRACE 硬上限
+  {
+    const instErr = await spawnInstance(await freePort(), {
+      SYGJ_CANCEL_DRAIN_MS: "200",
+      SYGJ_CANCEL_GRACE_MS: "2000",
+      SYGJ_TIMEOUT_MS: "1500",
+    });
+    if (instErr) {
+      extraServers.push(instErr.proc);
+      const sid = "cancel-err-ack-1";
+      mock.suppressEndSessions.add(sid);
+      mock.reply = "旧轮";
+      mock.endDelayMs = 5000;
+      mock.cancelResult = "err:mock_cancel_rejected";
+      mock.cancels.length = 0;
+      await abortStreamingTurn(instErr.base, sid);
+      const r1 = await retrySession(instErr.base, sid);
+      await r1.text().catch(() => {});
+      check("SY-13 取消未被确认时同 session 重试 409", r1.status === 409, `${r1.status}`);
+      await sleep(350);
+      const r2 = await retrySession(instErr.base, sid);
+      await r2.text().catch(() => {});
+      check("SY-13 取消 err 响应不会触发 DRAIN 窗口提前放开（仍 409）", r2.status === 409, `${r2.status}`);
+      await sleep(1800); // 距取消约 2.4s > GRACE 2s
+      mock.cancelResult = null;
+      mock.endDelayMs = 0;
+      mock.suppressEndSessions.delete(sid);
+      mock.reply = "grace 后";
+      const r3 = await retrySession(instErr.base, sid);
+      const j3 = await r3.json().catch(() => ({}));
+      check(
+        "SY-13 取消未确认时在 CANCEL_GRACE_MS 硬上限后放开",
+        r3.status === 200 && j3.choices?.[0]?.message?.content === "grace 后",
+        `${r3.status} ${JSON.stringify(j3).slice(0, 160)}`
+      );
+      mock.cancelResult = null;
+    } else {
+      check("SY-13 取消未确认实例启动", false, "spawnInstance 失败");
+    }
   }
 } catch (e) {
   state.fail++;
