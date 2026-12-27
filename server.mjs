@@ -77,6 +77,9 @@ const TOOL_TIMEOUT_MS = numConfig("SYGJ_TOOL_TIMEOUT_MS", process.env.SYGJ_TOOL_
 // 静默/交互计时改为单只 watchdog 周期检查 deadline：事件只改数值，不再每个 chunk 重建 setTimeout（SY-11）。
 // 刻度取三段窗口最小值的 1/4，上限 1s；测试用短超时（1.5s）时约 375ms 粒度，超时点最多滞后一个刻度。
 const WATCHDOG_TICK_MS = Math.max(20, Math.min(1000, Math.floor(Math.min(TIMEOUT_MS, INTERACTION_TIMEOUT_MS, TOOL_TIMEOUT_MS) / 4)));
+// SSE 注释心跳间隔（毫秒；0 关闭）。工具执行期上游可静默最长 TOOL_TIMEOUT_MS（900s），
+// 而 ask.mjs --stream 默认 600s 无数据即判空闲超时；心跳让连接与客户端计时器保持活跃（SY-4）。
+const SSE_KEEPALIVE_MS = numConfig("SYGJ_SSE_KEEPALIVE_MS", process.env.SYGJ_SSE_KEEPALIVE_MS || "", 15000, 0);
 // 取消确认时限：发出 session.cancel 后等旧轮终态的最长时间，期间同 session 不允许开新轮（防止迟到事件串轮）。
 const CANCEL_GRACE_MS = numConfig("SYGJ_CANCEL_GRACE_MS", process.env.SYGJ_CANCEL_GRACE_MS || "", 10000);
 // 全局活跃轮次上限：生意管家是单窗口执行体，过多并发只会互相拖垮。
@@ -1600,6 +1603,27 @@ async function handleChatCompletions(req, res, body) {
       if (closed || res.writableEnded || res.destroyed) return;
       res.write(`: sygj-${name} ${JSON.stringify(obj)}\n\n`);
     };
+    // 空闲心跳：任何 finish/close 路径都要清理，避免 interval 泄漏到已结束的响应上。
+    let keepaliveTimer = null;
+    const stopKeepalive = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    };
+    if (SSE_KEEPALIVE_MS > 0) {
+      keepaliveTimer = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          stopKeepalive();
+          return;
+        }
+        sseComment("keepalive", {
+          status: turnStatusView(turn),
+          idle_ms: Date.now() - (turn.lastEventAt || turn.startedAt),
+        });
+      }, SSE_KEEPALIVE_MS);
+      keepaliveTimer.unref?.();
+    }
     const turnMeta = () => ({
       ...turnSnapshot(turn),
       status: turnStatusView(turn),
@@ -1619,6 +1643,7 @@ async function handleChatCompletions(req, res, body) {
     };
     // 正常结束：finish_reason + usage + sygj 元信息 + [DONE]
     const finish = (finishReason = "stop") => {
+      stopKeepalive();
       if (closed || res.writableEnded || res.destroyed) return;
       closed = true;
       turn.listeners.clear();
@@ -1644,6 +1669,7 @@ async function handleChatCompletions(req, res, body) {
     // 失败结束：按 OpenAI 惯例发 error 事件，不发 finish_reason/usage/[DONE]，
     // 避免客户端把“上游失败”当成“正常回答结束”。
     const finishWithError = (err) => {
+      stopKeepalive();
       if (closed || res.writableEnded || res.destroyed) return;
       closed = true;
       turn.listeners.clear();
@@ -1697,6 +1723,7 @@ async function handleChatCompletions(req, res, body) {
     // 客户端提前断开：本轮已无人接收，及时中止上游，别让生意管家空跑。
     // 流式连接只有在真断开时才会走到这里（交互等待期间流是保持打开的），所以 force=true。
     res.on("close", () => {
+      stopKeepalive();
       if (closed || res.writableEnded) return;
       closed = true;
       turn.listeners.clear();

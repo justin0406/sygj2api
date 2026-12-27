@@ -113,7 +113,8 @@ node server.mjs --port 8787
 流式：`"stream":true`，返回 `text/event-stream`：
 - 逐段 `delta.content`（正文增量）
 - **`delta.reasoning_content`**（思考过程，DeepSeek 风格；`"stream_thinking":false` 或 `SYGJ_STREAM_THINKING=0` 关闭）
-- **注释行** `: sygj-status {...}`（当前阶段，如「正在检索可用技能...」）与 `: sygj-interaction {...}`（待应答交互），SSE 规范保证标准客户端忽略它们
+- **注释行** `: sygj-status {...}`（当前阶段，如「正在检索可用技能...」）、`: sygj-interaction {...}`（待应答交互）与 `: sygj-keepalive {"status":…,"idle_ms":…}`（静默期心跳，默认每 15s），SSE 规范保证标准客户端忽略它们
+- 空闲心跳：工具执行期上游可静默最长 `SYGJ_TOOL_TIMEOUT_MS`（默认 900s），心跳让连接与客户端空闲计时（`ask.mjs --stream` 默认 600s）保持活跃，`SYGJ_SSE_KEEPALIVE_MS=0` 可关闭
 - 正常结束发 `finish_reason:"stop"` + `usage` + `sygj` 元信息 + `[DONE]`
 - **失败时发结构化 `data: {"error":{...},"sygj":{...}}` 并结束**：不再把 `[错误] …` 混进正文，也不会伪装成 `finish_reason:"stop"`
 
@@ -252,6 +253,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `SYGJ_HEARTBEAT_MAX_FAILS` | 2 | 连续失败几次才判定断连（避免一次页面卡顿误杀在途轮次） |
 | `SYGJ_WORKDIR` / `--workdir` | 空 | 默认工作目录覆盖：所有未显式指定 work_dir 的请求都用它（优先级：请求 > 此变量 > 生意管家全局配置）。`start-sygj2api.cmd` 默认设为项目目录 |
 | `SYGJ_STREAM_THINKING` | 1 | =0 关闭 SSE 的 `reasoning_content` 思考流 |
+| `SYGJ_SSE_KEEPALIVE_MS` | 15000 | SSE 注释心跳 `: sygj-keepalive` 间隔（毫秒）；=0 关闭 |
 | `SYGJ_AUTO_ANSWER` | 空 | 非空时自动以该文本应答上游提问（无人值守；谨慎开启）。**`start-sygj2api.cmd` 默认已设置**，见「启动 / 停止」警示 |
 | `SYGJ_AUTO_APPROVE` / `--auto-approve` | 0 | =1 时自动批准权限请求（谨慎开启）。**`start-sygj2api.cmd` 默认已注入 `--auto-approve`**，见「启动 / 停止」警示 |
 | `SYGJ_ALLOW_ORIGIN` | 空 | 允许的浏览器 Origin（逗号分隔）。默认拒绝一切带 Origin 的请求 |

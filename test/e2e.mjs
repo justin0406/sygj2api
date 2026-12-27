@@ -1413,6 +1413,70 @@ try {
   } else {
     check("watchdog 实例启动", false, "spawnInstance 失败");
   }
+
+  // 29. SY-4：SSE 保活注释帧（工具期长时间静默时维持连接与客户端空闲计时）
+  const instKeep = await spawnInstance(await freePort(), {
+    SYGJ_SSE_KEEPALIVE_MS: "150",
+    SYGJ_TIMEOUT_MS: "1500",
+    SYGJ_TOOL_TIMEOUT_MS: "10000",
+  });
+  if (instKeep) {
+    extraServers.push(instKeep.proc);
+    // 29a. 工具静默 1s 期间应收到 : sygj-keepalive 注释帧，流正常收尾且不污染正文
+    mock.reply = "存活";
+    mock.toolSilentMs = 1000;
+    const r29 = await fetch(instKeep.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "keepalive" }] }),
+    });
+    const s29 = await sseCollect(r29);
+    check(
+      "SSE 静默期发送 : sygj-keepalive 注释帧（含 status/idle_ms）",
+      s29.comments.filter((c) => c.startsWith("sygj-keepalive")).length >= 3 &&
+        s29.comments.some((c) => {
+          try {
+            const j = JSON.parse(c.slice("sygj-keepalive".length));
+            return typeof j.status === "string" && typeof j.idle_ms === "number";
+          } catch {
+            return false;
+          }
+        }),
+      JSON.stringify(s29.comments).slice(0, 240)
+    );
+    check(
+      "keepalive 不污染正文/事件且以 [DONE] 正常收尾",
+      s29.text === "存活" && s29.done === true && s29.events.at(-1) === "[DONE]",
+      `text=${JSON.stringify(s29.text)} done=${s29.done}`
+    );
+    // 29b. ask.mjs --stream：空闲计时 700ms < 工具静默 1600ms，靠 keepalive 不中断并拿到结果
+    mock.reply = "工具完成";
+    mock.toolSilentMs = 1600;
+    const askStreamRes = await new Promise((resolve) => {
+      const t0 = Date.now();
+      const p = spawn(process.execPath, [path.join(ROOT, "ask.mjs"), "--stream", "hi"], {
+        cwd: ROOT,
+        env: { ...process.env, SYGJ_BASE: instKeep.base, SYGJ_TIMEOUT: "700", SYGJ_API_TOKEN: "" },
+      });
+      let out = "";
+      let err = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (err += d));
+      const killer = setTimeout(() => p.kill(), 10000);
+      p.on("close", (code) => {
+        clearTimeout(killer);
+        resolve({ code, out, err, ms: Date.now() - t0 });
+      });
+    });
+    check(
+      "ask.mjs --stream 在工具静默超过空闲超时时靠 keepalive 正常完成",
+      askStreamRes.code === 0 && askStreamRes.out.includes("工具完成") && !askStreamRes.err.includes("流式读取中断") && askStreamRes.ms > 1000,
+      `code=${askStreamRes.code} ms=${askStreamRes.ms} out=${JSON.stringify(askStreamRes.out.slice(0, 80))} err=${askStreamRes.err.slice(-160)}`
+    );
+    mock.toolSilentMs = 0;
+  } else {
+    check("keepalive 实例启动", false, "spawnInstance 失败");
+  }
 } catch (e) {
   state.fail++;
   console.log("FAIL  测试脚本异常: " + (e?.stack || e));
