@@ -93,6 +93,7 @@ const mock = {
   pageGone: false, // true 时页面没有可用的 electronAPI（模拟停在登录页）
   toolSilentMs: 0, // >0 时模拟「工具执行期间上游完全静默」这么久
   silentWithToolCall: true, // false 时静默期不发 toolCall（对照组：纯静默，应被常规超时杀掉）
+  slowChunks: null, // { parts: string[], intervalMs: number, end: boolean } 按间隔慢速推送 messageChunk；end=false 时不发 sessionEnd
 };
 
 const WS_PATH = "/devtools/page/mock-1";
@@ -252,14 +253,29 @@ cdpServer.on("upgrade", (req, socket) => {
       // traceId 可被测试覆盖：默认不回显网关传入的 traceId（与“上游自造 trace”等价）。
       push("update.sessionStart", { runId: "turn_mock", traceId: mock.traceId ?? "trace_mock" });
       push("update.processingStatus", { detail: "正在检索可用技能...", phase: "thinking" });
-      for (const part of (mock.think || "").split("|")) {
-        if (part) push("update.thoughtChunk", { content: part, attemptId: "att-1" });
-      }
-      for (const part of mock.reply.split("|")) push("update.messageChunk", { content: part });
       const finish = () => {
         push("update.tokenUsage", { model: "advanced", promptTokens: 10, completionTokens: 5, totalTokens: 15 });
         push("update.sessionEnd", { loopEndReason: "final_answer", iterationCount: 1, skills: [] });
       };
+      if (mock.slowChunks) {
+        // 慢速分片：用于验证滚动静默超时 watchdog（事件跨过 TIMEOUT_MS 仍存活 / 停止事件后按时超时）
+        const slow = mock.slowChunks;
+        let idx = 0;
+        const tick = () => {
+          if (idx >= slow.parts.length) {
+            if (slow.end) finish();
+            return;
+          }
+          push("update.messageChunk", { content: slow.parts[idx++] });
+          setTimeout(tick, slow.intervalMs);
+        };
+        setTimeout(tick, slow.intervalMs);
+        return;
+      }
+      for (const part of (mock.think || "").split("|")) {
+        if (part) push("update.thoughtChunk", { content: part, attemptId: "att-1" });
+      }
+      for (const part of mock.reply.split("|")) push("update.messageChunk", { content: part });
       // 工具静默：复刻实测的真实时序 —— 工具执行期间上游完全不发事件。
       // 用于验证「工具期用 TOOL_TIMEOUT_MS，不被常规静默超时误杀」。
       if (mock.toolSilentMs > 0) {
@@ -1358,6 +1374,44 @@ try {
     mock.silentWithToolCall = true;
   } else {
     check("对照组实例启动", false, "spawnInstance 失败");
+  }
+
+  // 28. SY-11：静默计时改 deadline/watchdog 后滚动刷新与超时语义保持不变
+  const instWatch = await spawnInstance(await freePort(), { SYGJ_TIMEOUT_MS: "700" });
+  if (instWatch) {
+    extraServers.push(instWatch.proc);
+    // 28a. 每 150ms 一片、共 8 片（约 1.2s > TIMEOUT 700ms）：事件持续刷新 deadline，不应被误杀
+    mock.slowChunks = { parts: ["a", "b", "c", "d", "e", "f", "g", "h"], intervalMs: 150, end: true };
+    const r28a = await fetch(instWatch.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "慢速分片" }] }),
+    });
+    const j28a = await r28a.json().catch(() => ({}));
+    check(
+      "watchdog：持续有事件时跨过 TIMEOUT_MS 仍正常完成",
+      r28a.status === 200 && j28a.choices?.[0]?.message?.content === "abcdefgh",
+      `${r28a.status} ${JSON.stringify(j28a).slice(0, 200)}`
+    );
+    // 28b. 推 3 片后静默（end:false）：应在最后一片后约 TIMEOUT_MS（+刻度粒度）触发 504 api_timeout
+    mock.slowChunks = { parts: ["x", "y", "z"], intervalMs: 100, end: false };
+    const t28 = Date.now();
+    const r28b = await fetch(instWatch.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "分片后静默" }] }),
+    });
+    const j28b = await r28b.json().catch(() => ({}));
+    const ms28 = Date.now() - t28;
+    // 最后一片约在 300ms，静默 700ms → 约 1000ms 后超时；上限留 800ms 给 tick 粒度与调度
+    check(
+      "watchdog：事件停止后在静默窗口到点超时（504）",
+      r28b.status === 504 && /等待生意管家回复超时/.test(j28b.error?.message || "") && j28b.error?.code === "504" && ms28 >= 850 && ms28 < 2600,
+      `${r28b.status} ${ms28}ms ${JSON.stringify(j28b).slice(0, 200)}`
+    );
+    mock.slowChunks = null;
+  } else {
+    check("watchdog 实例启动", false, "spawnInstance 失败");
   }
 } catch (e) {
   state.fail++;

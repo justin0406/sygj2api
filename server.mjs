@@ -74,6 +74,9 @@ const MAX_TURN_MS = numConfig("SYGJ_MAX_TURN_MS", process.env.SYGJ_MAX_TURN_MS |
  * 生意管家自身 bash 工具最长 600s，这里默认 900s 留出余量。
  */
 const TOOL_TIMEOUT_MS = numConfig("SYGJ_TOOL_TIMEOUT_MS", process.env.SYGJ_TOOL_TIMEOUT_MS || "", 900000);
+// 静默/交互计时改为单只 watchdog 周期检查 deadline：事件只改数值，不再每个 chunk 重建 setTimeout（SY-11）。
+// 刻度取三段窗口最小值的 1/4，上限 1s；测试用短超时（1.5s）时约 375ms 粒度，超时点最多滞后一个刻度。
+const WATCHDOG_TICK_MS = Math.max(20, Math.min(1000, Math.floor(Math.min(TIMEOUT_MS, INTERACTION_TIMEOUT_MS, TOOL_TIMEOUT_MS) / 4)));
 // 取消确认时限：发出 session.cancel 后等旧轮终态的最长时间，期间同 session 不允许开新轮（防止迟到事件串轮）。
 const CANCEL_GRACE_MS = numConfig("SYGJ_CANCEL_GRACE_MS", process.env.SYGJ_CANCEL_GRACE_MS || "", 10000);
 // 全局活跃轮次上限：生意管家是单窗口执行体，过多并发只会互相拖垮。
@@ -842,7 +845,11 @@ function beginTurn(sessionId, opts = {}) {
     interactions: [],
     resolve: null,
     reject: null,
-    timer: null,
+    // 计时状态（由 turn.watchdog 周期检查，不再持有一次性 setTimeout）：
+    // silenceDeadline = 距最近一次上游活动的静默截止点；interactionDeadline = 交互等待截止点。
+    silenceDeadline: 0,
+    interactionDeadline: 0,
+    watchdog: null,
     maxTimer: null,
     httpWaitRejected: false, // HTTP 等待已以 408 放掉，避免重复 reject
     httpWaitReleased: false, // 上面的释放是网关主动行为，之后的 close 不算客户端放弃
@@ -865,20 +872,56 @@ function beginTurn(sessionId, opts = {}) {
 
   turns.set(sessionId, turn);
   armSilenceTimer(turn);
+  turn.watchdog = setInterval(() => checkTurnDeadlines(turn), WATCHDOG_TICK_MS);
+  turn.watchdog.unref?.();
   return turn;
 }
 
+function stopTurnWatchdog(turn) {
+  if (turn.watchdog) {
+    clearInterval(turn.watchdog);
+    turn.watchdog = null;
+  }
+}
+
 /**
- * 滚动静默计时：任何真实上游活动都重置。交互等待期间由交互计时器接管。
+ * 滚动静默计时：任何真实上游活动都只更新 deadline 数值（O(1)）。交互等待期间由交互计时器接管。
  * 工具执行期（turn.inTool）用更长的 TOOL_TIMEOUT_MS —— 实测该期间上游完全不发事件。
  */
 function armSilenceTimer(turn, delay) {
-  clearTimeout(turn.timer);
   if (turn.done) return;
   const base = turn.inTool ? TOOL_TIMEOUT_MS : TIMEOUT_MS;
-  const windowMs = delay ?? base;
-  turn.timer = setTimeout(() => {
-    if (turn.done) return;
+  turn.silenceDeadline = Date.now() + (delay ?? base);
+  turn.interactionDeadline = 0;
+}
+
+/** 交互等待上限：与静默超时完全独立，默认 900s。 */
+function armInteractionTimer(turn) {
+  if (turn.done) return;
+  turn.interactionDeadline = Date.now() + INTERACTION_TIMEOUT_MS;
+  turn.silenceDeadline = 0;
+}
+
+/** watchdog 单次检查：先判交互等待截止点，再判静默截止点（与原两套 setTimeout 语义一致）。 */
+function checkTurnDeadlines(turn) {
+  if (turn.done) return;
+  const now = Date.now();
+  if (turn.interactionDeadline && now >= turn.interactionDeadline) {
+    const pending = pendingInteractions(turn);
+    if (!pending.length) {
+      armSilenceTimer(turn);
+      return;
+    }
+    finishTurn(
+      turn,
+      `交互等待超时（${Math.round(INTERACTION_TIMEOUT_MS / 1000)}s 内未应答 ${pending.length} 个交互），已取消本轮`,
+      504,
+      FAILED_STATUS.INTERACTION_TIMEOUT,
+      "api_interaction_timeout"
+    );
+    return;
+  }
+  if (turn.silenceDeadline && now >= turn.silenceDeadline) {
     const pending = pendingInteractions(turn);
     if (pending.length) {
       // 兜底：正常情况下交互一到就会切到交互计时器，这里只防御状态错位。
@@ -894,28 +937,7 @@ function armSilenceTimer(turn, delay) {
       FAILED_STATUS.TIMEOUT,
       "api_timeout"
     );
-  }, windowMs);
-}
-
-/** 交互等待上限：与静默超时完全独立，默认 900s。 */
-function armInteractionTimer(turn) {
-  clearTimeout(turn.timer);
-  if (turn.done) return;
-  turn.timer = setTimeout(() => {
-    if (turn.done) return;
-    const pending = pendingInteractions(turn);
-    if (!pending.length) {
-      armSilenceTimer(turn);
-      return;
-    }
-    finishTurn(
-      turn,
-      `交互等待超时（${Math.round(INTERACTION_TIMEOUT_MS / 1000)}s 内未应答 ${pending.length} 个交互），已取消本轮`,
-      504,
-      FAILED_STATUS.INTERACTION_TIMEOUT,
-      "api_interaction_timeout"
-    );
-  }, INTERACTION_TIMEOUT_MS);
+  }
 }
 
 function interactionPendingError(turn, pending) {
@@ -940,7 +962,7 @@ function teardownTurn(turn, err, status, cancelReason) {
   turn.done = true;
   turn.status = status;
   turn.error = err;
-  clearTimeout(turn.timer);
+  stopTurnWatchdog(turn);
   clearTimeout(turn.maxTimer);
   turns.delete(turn.sessionId);
   recordFinished(turn, status);
@@ -1151,7 +1173,7 @@ function applyNotification(method, p) {
     turn.status = "done";
     turn.error = null;
     turn.loopEndReason = obj.loopEndReason || null;
-    clearTimeout(turn.timer);
+    stopTurnWatchdog(turn);
     clearTimeout(turn.maxTimer);
     emit(turn, {
       type: "end",
@@ -1225,7 +1247,6 @@ function applyNotification(method, p) {
         turn.status = "waiting_interaction";
         const err = interactionPendingError(turn, [entry]);
         emit(turn, { type: "waiting", error: err, interaction: entry });
-        clearTimeout(turn.timer);
         turn.reject(err);
         armInteractionTimer(turn);
       } else {
