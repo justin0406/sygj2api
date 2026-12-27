@@ -155,7 +155,7 @@ node server.mjs --port 8787
 > （生意管家自身 bash 上限就是 600s）。网关在收到 `toolCall(status=running)` 时切到工具窗口，
 > 收到 `toolCallResult` 后切回常规窗口。
 
-另有 `SYGJ_CANCEL_GRACE_MS`（默认 10s）：超时/断开后取消上游的确认窗口，期间同一 session 的新请求返回 409（`retryable`），避免旧轮迟到事件串进新轮。
+另有取消隔离窗口（`SY-13` 保守方案）：超时/断开后向旧轮发 `session.cancel`，在取消未被确认、旧轮终态未到达、或保守窗口 `SYGJ_CANCEL_DRAIN_MS`（默认 3s，从取消确认起算；0 恢复「确认即放开」）内，同 session 新请求返回 409（`取消中`，可重试）；取消未被确认时最多等到 `SYGJ_CANCEL_GRACE_MS`（默认 10s）硬上限；旧轮 `sessionEnd` / 致命错误终态到达可提前放开。该策略在离线 e2e（假 CDP）覆盖，真实 AgentHub 取消后的迟到事件时序仍待真机确认。
 
 **跨轮隔离**：网关给每轮分配 `turn_id` 并作为 `traceId` 传给上游；只接受带本轮 trace 或本轮 `sessionStart` 之后的事件，旧轮的迟到分片/结束事件会被丢弃。同一 session 的并发仍返回 409。
 
@@ -251,7 +251,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `SYGJ_TOOL_TIMEOUT_MS` | 900000 | **工具执行期上限**：工具期间上游完全静默，用独立长窗口（默认 900s > bash 上限 600s） |
 | `SYGJ_INTERACTION_TIMEOUT_MS` | 900000 | **交互等待上限**（与静默超时相互独立）：从交互出现开始计，到点取消 |
 | `SYGJ_MAX_TURN_MS` | 3600000 | 单轮绝对上限，防止无限跑（终态 `max_turn`） |
-| `SYGJ_CANCEL_GRACE_MS` | 10000 | 取消确认窗口：超时/断开后同 session 的新请求在此期间返回 409（`retryable`） |
+| `SYGJ_CANCEL_GRACE_MS` | 10000 | 取消隔离硬上限：取消未被确认/旧轮终态未到时，同 session 最多 409 这么久（到点必放开） |
+| `SYGJ_CANCEL_DRAIN_MS` | 3000 | 取消确认后的保守窗口：继续等旧轮终态；终态到达可提前放开，=0 恢复确认即放开（SY-13） |
 | `SYGJ_MAX_ACTIVE_TURNS` | 8 | 全局活跃轮次上限，超过返回 429 |
 | `SYGJ_HEARTBEAT_MS` | 30000 | CDP 心跳探活间隔。=0 关闭 |
 | `SYGJ_HEARTBEAT_MAX_FAILS` | 2 | 连续失败几次才判定断连（避免一次页面卡顿误杀在途轮次） |
@@ -280,7 +281,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
   再用 `GET /sygj/turn` 轮询结果。`SYGJ_AUTO_ANSWER` / `--auto-approve` 可无人值守放行（有风险）。
   注意上游自身有提问超时机制（超时按默认选项继续），所以交互窗口不是无限的。
 - **模型参数不生效**：`model` 只回显，实际模型由生意管家配置决定，避免把两套配置搞乱。
-- **同一 session 同一时刻只能跑一轮**：并发用第二个请求会得到 409（取消确认窗口内也是 409，但带 `retryable`），
+- **同一 session 同一时刻只能跑一轮**：并发用第二个请求会得到 409（取消隔离窗口内也是 409，提示「取消中」，可重试），
   换 session 或等上一轮结束。
 - **仅本机**：服务只绑定 `127.0.0.1`，且校验 `Host` 必须是 `127.0.0.1`/`localhost`（挡 DNS rebinding）；
   跨站请求按 `Sec-Fetch-Site` 与 `Origin` 双重拒绝。浏览器页面要调用需显式设 `SYGJ_ALLOW_ORIGIN`。
@@ -291,7 +292,11 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 
 | 文件 | 作用 |
 |---|---|
-| `server.mjs` | 网关主体（CDP 连接、session/轮次管理、OpenAI 兼容层） |
+| `server.mjs` | 组合根：解析环境变量/命令行配置、装配依赖、启动与优雅退出（SY-9 拆出后仅 220 余行） |
+| `lib/cdp-page.mjs` | CDP 连接层（选页/连接/页面桥安装校验/prompt/cancel/应答/心跳/模型目录） |
+| `lib/turns.mjs` | 会话/轮次状态机（watchdog 计时、事件归属、交互解析/自动应答、取消 draining、归档与视图） |
+| `lib/openai.mjs` | OpenAI 协议转换与 SSE 编码纯函数（`messageText`/`budgetHistory`/`buildHistory`/`encodeSseData`/`encodeSseComment`/`respondPayloadError`） |
+| `lib/http-router.mjs` | HTTP 路由层（Host/Origin 校验、健康/状态、模型目录、chat/native/sygj/调试端点） |
 | `start-agent-hub.cmd` | 带 `--remote-debugging-port=9222` 启动生意管家（含单实例竞态防护） |
 | `start-gateway.cmd` | 一键全链：启动生意管家(CDP) → 等 9222 真通 → 启动网关，已就绪时直接退出 |
 | `start-sygj2api.cmd` | detached 启动网关，日志落 `server.log` / `server.err.log`，PID 写 `server.pid` |
@@ -306,7 +311,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `tools/recon/find-config-update.mjs` | 【一次性侦察，已归档】在 renderer 产物里搜 `config.update` 调用点（结论已进「限制」；`--assets` / `SYGJ_RECON_ASSETS` 指定解包目录，输出 `tools/recon/out/`） |
 | `ask.mjs` | 命令行调用工具（stdout 只有回答正文，诊断走 stderr），给 ZCode/DSH/任何 shell 用 |
 | `INTEGRATIONS.md` | 在 ZCode / DSH 里接入的配置说明 |
-| `test/e2e.mjs` | 离线端到端测试：假 CDP 冒充生意管家，覆盖流式/多轮/409/取消/交互必填校验/幂等/跨轮隔离/鉴权/Host/Origin 白名单/健康检查/断连（111 项，`node test/e2e.mjs` 或 `npm test`） |
+| `test/e2e.mjs` | 离线端到端测试：假 CDP 冒充生意管家，覆盖流式/多轮/409/取消/取消隔离窗口（SY-13）/交互必填校验/幂等/跨轮隔离/鉴权/Host/Origin 白名单/健康检查/断连（146 项，`node test/e2e.mjs` 或 `npm test`） |
+| `test/unit.mjs` | 纯函数最小单测（26 项，`node test/unit.mjs`）：`lib/openai.mjs` 的 `messageText` / `budgetHistory` / `buildHistory` / SSE 编码 / `respondPayloadError` / `errBody` |
 | `test/_helpers.mjs` | 测试共享工具：check 计数器/freePort/waitPort/sseCollect/sleep |
 | `test/live.mjs` | 活体测试：打真实 AgentHub（消耗真实额度）。冒烟默认；`--interaction` 带交互用例；`--extra` 只跑边界专项（跨轮隔离/应答幂等/交互宽限/断开取消，原 test/live-extra.mjs 已并入） |
 | `test/live-liveness.mjs` | 活体活性测量：装全量 tap 跑长工具，分析工具期事件间隔（`--sleep 60 --short-timeout 5000`） |
@@ -324,7 +330,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions ^
 | `/health` 200 但请求超时 | 看 `server.log` 是否有「交互请求」；复杂任务或权限确认会阻塞。超时后会自动 `session.cancel` |
 | 408 `正在等待交互应答` | 交互出现时非流式会立即 408（不是故障）。按 `sygj.interactions[].respond_hint` 应答，再查 `/sygj/turn` |
 | 409 `该 session 正在执行` | 同一 `x-sygj-session` 并发了两轮；等上一轮结束或换 session |
-| 409 `上一轮正在取消中`（`retryable`） | 上一轮超时/断开后 `SYGJ_CANCEL_GRACE_MS` 窗口内；等一两秒重试 |
+| 409 `上一轮正在取消中` | 上一轮超时/断开后的取消隔离窗口内（默认保守 3s，上限 `SYGJ_CANCEL_GRACE_MS` 10s）；等松开后重试或换 session |
 | 429 `并发轮次已达上限` | 同时活跃轮次超过 `SYGJ_MAX_ACTIVE_TURNS`（默认 8）；减少并发 |
 | 502 `CDP 已断开` / `cdp_lost` | 生意管家退出或页面刷新；重启它，服务会自动重连 |
 | 403 `不允许的 Origin` | 浏览器页面调用被拒。确需网页调用时设 `SYGJ_ALLOW_ORIGIN=http://你的页面源` |
